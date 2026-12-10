@@ -69,3 +69,12 @@ Smoke run, N=1 (reports/policy-smoke-n1.md); one run per cell, so this is **not*
 | low | faulty | rolled back, 102 s, 20 | **paused** at the deadline, 24 (4 of them 5xx) |
 
 Remaining for M4: the N=20 run (about 160 runs, roughly 4–5 hours), overlapping releases, ownership fencing per target by rollout UID/generation, p95 latency, and seeded fault randomness for true pairing.
+
+## M4 pieces added (unit-tested only; no cluster smoke run yet)
+
+- **p95 latency:** requests slower than `p95Ms` are counted from Traefik's duration histogram, using the nearest bucket at or above the threshold (default buckets 0.1/0.3/1.2/5 s). Fixed policy: roll back if more than 5% are slow. Evidence policy: roll back if the slow-share Wilson lower bound is above 5%, and advance only if its upper bound is below 5%.
+- **Step fence:** a metrics sample taken before the current step began is treated as stale and never acted on.
+- **Ownership fence:** `spec.target` names the routed resources. The TraefikService carries a `canary.flagship.dev/owner: name/uid/generation` annotation. A second Rollout on an active target goes Blocked. It takes over at step 0 once the owner finishes. A finished rollout, or an older generation, never writes again.
+- **Seeded faults:** InsightPulse PR 8 (`FAULT_SEED`). The replay does not send per-index X-Request-IDs yet.
+
+`cargo test`: 22 pass. Not yet done: cluster smoke runs for latency, overlap/fencing and seeded pairing; the replay sending request IDs; and the N=20 run.

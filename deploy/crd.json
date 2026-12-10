@@ -102,6 +102,11 @@
                       "type": "integer"
                     },
                     "type": "array"
+                  },
+                  "target": {
+                    "description": "Name of the routed target (Deployments, Services, TraefikService). Defaults to the Rollout\nname; two Rollouts with the same target are serialized by an ownership fence.",
+                    "nullable": true,
+                    "type": "string"
                   }
                 },
                 "required": [
@@ -119,7 +124,8 @@
                   "baseline": {
                     "default": {
                       "errors": 0,
-                      "requests": 0
+                      "requests": 0,
+                      "slow": 0
                     },
                     "properties": {
                       "errors": {
@@ -128,6 +134,13 @@
                         "type": "integer"
                       },
                       "requests": {
+                        "format": "uint64",
+                        "minimum": 0.0,
+                        "type": "integer"
+                      },
+                      "slow": {
+                        "default": 0,
+                        "description": "Requests slower than the latency threshold (by the nearest Traefik histogram bucket).",
                         "format": "uint64",
                         "minimum": 0.0,
                         "type": "integer"
