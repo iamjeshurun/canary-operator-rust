@@ -120,6 +120,7 @@ pub fn verdict(ro: &Rollout, step: usize, window: Option<Counts>, elapsed_s: i64
 }
 
 /// Next status from counters observed at `now` (tests and fresh scrapes).
+#[cfg_attr(not(test), allow(dead_code))]
 pub fn next_status(ro: &Rollout, now: chrono::DateTime<chrono::Utc>, counts: Option<Counts>) -> RolloutStatus {
     next_status_at(ro, now, counts.map(|c| Sample { counts: c, observed_at: now })).0
 }
