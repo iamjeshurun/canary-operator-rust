@@ -1,0 +1,20 @@
+name: CI
+on:
+  push:
+    branches: [main]
+  pull_request:
+permissions:
+  contents: read
+jobs:
+  test:
+    # Unit tests for the CRD, reconcile and rollback policy, and metrics parsing.
+    # The cluster milestones (make m1..m4) need Docker, k3s and the InsightPulse images; run them locally.
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo build --locked
+      - run: cargo test --locked
+      - name: CRD manifest is up to date
+        run: cargo run --quiet --locked -- crd | diff - deploy/crd.json
