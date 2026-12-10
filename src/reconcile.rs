@@ -1,6 +1,6 @@
 //! M1 reconcile: own the stable and canary Deployments/Services and the Traefik weights, and move
 //! the canary to the current step's weight. Advancing and rollback on metrics come in M2.
-use crate::crd::{release_of, Decision, Rollout, RolloutStatus};
+use crate::crd::{release_of, Decision, Policy, Rollout, RolloutStatus};
 use crate::metrics::{self, Counts, Sample};
 use kube::api::{Api, ApiResource, DynamicObject, GroupVersionKind, Patch, PatchParams};
 use kube::runtime::controller::Action;
@@ -100,6 +100,38 @@ pub enum Verdict {
     Advance,
     Promote,
     Rollback,
+    Pause,
+}
+
+/// 95% Wilson score interval for `errors` out of `n`.
+pub fn wilson(errors: u64, n: u64) -> (f64, f64) {
+    if n == 0 {
+        return (0.0, 1.0);
+    }
+    let (z, n, p) = (1.959_963_985, n as f64, errors as f64 / n as f64);
+    let denom = 1.0 + z * z / n;
+    let centre = (p + z * z / (2.0 * n)) / denom;
+    let half = z * ((p * (1.0 - p) + z * z / (4.0 * n)) / n).sqrt() / denom;
+    ((centre - half).max(0.0), (centre + half).min(1.0))
+}
+
+/// Evidence policy (M4): roll back only when the whole 95% interval for the canary's 5xx rate is
+/// above the threshold; advance only when it is entirely below (after the step interval); otherwise
+/// keep collecting until `deadlineS`, then pause with canary traffic at zero instead of guessing.
+pub fn evidence_verdict(ro: &Rollout, step: usize, window: Option<Counts>, elapsed_s: i64) -> Verdict {
+    let over_deadline = elapsed_s >= ro.spec.deadline_s as i64;
+    let Some(w) = window else {
+        return if over_deadline { Verdict::Pause } else { Verdict::Hold("no metrics window") };
+    };
+    let (lo, hi) = wilson(w.errors, w.requests);
+    let tau = ro.spec.metrics.error_rate;
+    if w.requests > 0 && lo > tau {
+        return Verdict::Rollback;
+    }
+    if hi < tau && elapsed_s >= ro.spec.step_interval_s as i64 {
+        return if step + 1 >= ro.spec.steps.len() { Verdict::Promote } else { Verdict::Advance };
+    }
+    if over_deadline { Verdict::Pause } else { Verdict::Hold("interval straddles the threshold") }
 }
 
 /// Fixed-threshold policy (M2). No decision until the step has `min_requests` canary requests;
@@ -157,9 +189,13 @@ fn decide_status(ro: &Rollout, now: chrono::DateTime<chrono::Utc>, counts: Optio
     let window = counts.map(|c| c.since(prev.baseline));
     let started = chrono::DateTime::parse_from_rfc3339(&prev.step_started_at).map(|t| t.with_timezone(&chrono::Utc)).unwrap_or(now);
     let elapsed = (now - started).num_seconds();
-    let v = verdict(ro, prev.step, window, elapsed);
+    let v = match ro.spec.policy {
+        Policy::Fixed => verdict(ro, prev.step, window, elapsed),
+        Policy::Evidence => evidence_verdict(ro, prev.step, window, elapsed),
+    };
+    let interval = window.map(|w| wilson(w.errors, w.requests));
     let evidence = json!({"window": window, "elapsedS": elapsed, "errorRateThreshold": ro.spec.metrics.error_rate,
-                          "minRequests": ro.spec.min_requests});
+                          "minRequests": ro.spec.min_requests, "policy": ro.spec.policy, "wilson95": interval});
     let mut s = prev.clone();
     let decide = |s: &mut RolloutStatus, action: &str, reason: String| {
         s.decisions.push(Decision { at: at.clone(), step: s.step, action: action.into(), reason, evidence: evidence.clone() });
@@ -180,6 +216,11 @@ fn decide_status(ro: &Rollout, now: chrono::DateTime<chrono::Utc>, counts: Optio
             s.baseline = counts.unwrap();
             let reason = format!("healthy for {elapsed}s; canary weight {}", s.canary_weight);
             decide(&mut s, "advance", reason);
+        }
+        Verdict::Pause => {
+            s.phase = "Paused".into();
+            s.canary_weight = 0;
+            decide(&mut s, "pause", format!("deadline {}s reached without conclusive evidence", ro.spec.deadline_s));
         }
         Verdict::Promote => {
             s.phase = "Promoted".into();
@@ -301,6 +342,39 @@ mod tests {
         }
         s = next_status(&ro(1, Some(s)), t(124), c(200, 1));
         assert_eq!((s.phase.as_str(), s.canary_weight), ("Promoted", 100));
+    }
+
+    fn evidence(mut r: Rollout) -> Rollout { r.spec.policy = Policy::Evidence; r.spec.deadline_s = 120; r }
+
+    #[test]
+    fn wilson_interval() {
+        let (lo, hi) = wilson(0, 73);
+        assert!(lo == 0.0 && hi < 0.05 && hi > 0.04, "{hi}");
+        let (lo, _) = wilson(6, 20);
+        assert!(lo > 0.05 && lo < 0.15, "{lo}");
+        assert_eq!(wilson(0, 0), (0.0, 1.0));
+    }
+
+    #[test]
+    fn evidence_policy_waits_where_fixed_rolls_back() {
+        // 2 errors in 20 requests: 10% point estimate, but the interval includes the 5% threshold.
+        let fixed0 = next_status(&ro(1, None), t(0), c(0, 0));
+        assert_eq!(next_status(&ro(1, Some(fixed0)), t(40), c(20, 2)).phase, "RolledBack");
+        let ev0 = next_status(&evidence(ro(1, None)), t(0), c(0, 0));
+        let held = next_status(&evidence(ro(1, Some(ev0.clone()))), t(40), c(20, 2));
+        assert_eq!((held.phase.as_str(), held.decisions.len()), ("Progressing", 1));
+        // 8 errors in 20: the whole interval is above 5%.
+        assert_eq!(next_status(&evidence(ro(1, Some(ev0))), t(40), c(20, 8)).phase, "RolledBack");
+    }
+
+    #[test]
+    fn evidence_policy_advances_only_on_conclusive_health_and_pauses_at_deadline() {
+        let ev0 = next_status(&evidence(ro(1, None)), t(0), c(0, 0));
+        assert_eq!(next_status(&evidence(ro(1, Some(ev0.clone()))), t(40), c(30, 0)).step, 0, "30 clean requests is not enough");
+        assert_eq!(next_status(&evidence(ro(1, Some(ev0.clone()))), t(40), c(80, 0)).step, 1);
+        let paused = next_status(&evidence(ro(1, Some(ev0))), t(121), c(30, 0));
+        assert_eq!((paused.phase.as_str(), paused.canary_weight), ("Paused", 0));
+        assert_eq!(paused.decisions.last().unwrap().action, "pause");
     }
 
     #[test]

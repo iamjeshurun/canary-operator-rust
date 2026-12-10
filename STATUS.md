@@ -49,3 +49,23 @@ Next: M3, operator restart mid-rollout and delayed/stale metrics.
 Limits: the operator runs as a host process killed with SIGKILL, not as an in-cluster pod (no image or RBAC manifests yet). The lag buffer is shared by all rollouts in one process. Everything above is under replayed load on local k3s with one replica per release. `cargo test`: 15 pass. On the M3 code, `make m1` passes again (950/50). `make m2` passes again: rollback 45.6 s after start and 36.1 s after the first bad response, with 15 requests exposed, 2 of them 5xx. The error count differs from the earlier runs' 4 because the fault is random.
 
 Next: M4, fixed vs evidence policy over N paired runs.
+
+## M4 · fixed vs evidence policy: harness built, smoke run only (N=1), not done
+
+- **Evidence policy:** a 95% Wilson interval on the step's canary 5xx rate. It rolls back only if the whole interval is above the threshold, advances only if the whole interval is below it (after the step interval), and otherwise keeps collecting until `deadlineS`. At the deadline it **pauses**: canary weight 0, phase Paused, decision "pause". The fixed policy is the M2 rule. `cargo test`: 18 pass.
+- **Harness (`make m4 N=…`, scripts/m4.py):**
+  - Stable and the healthy canary carry 1% background 5xx noise; the faulty canary has 20%. The threshold is 8%. Steps 10/50/100, 10 s interval, 120 s deadline.
+  - Traffic is normal (8 req/s) or low (2 req/s) from the same fixed request file. Both policies run back to back on the same Rollout for each (traffic, release, i).
+  - Image switches happen outside measured runs.
+  - Exposure is the Traefik canary counter delta per run.
+
+Smoke run, N=1 (reports/policy-smoke-n1.md); one run per cell, so this is **not** evidence about the policies:
+
+| traffic | canary | fixed | evidence |
+|---|---|---|---|
+| normal | healthy | promoted, 46 s, 141 canary requests | promoted, 91 s, 251 |
+| normal | faulty | rolled back, 27 s, 20 | rolled back, 26 s, 19 |
+| low | healthy | promoted, 132 s, 61 | **paused** at the deadline, 25 |
+| low | faulty | rolled back, 102 s, 20 | **paused** at the deadline, 24 (4 of them 5xx) |
+
+Remaining for M4: the N=20 run (about 160 runs, roughly 4–5 hours), overlapping releases, ownership fencing per target by rollout UID/generation, p95 latency, and seeded fault randomness for true pairing.

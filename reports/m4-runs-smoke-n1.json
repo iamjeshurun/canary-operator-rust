@@ -1,0 +1,186 @@
+[
+ {
+  "policy": "fixed",
+  "phase": "Promoted",
+  "seconds": 45.7,
+  "decisions": [
+   [
+    "set_weight",
+    0
+   ],
+   [
+    "advance",
+    1
+   ],
+   [
+    "advance",
+    2
+   ],
+   [
+    "promote",
+    2
+   ]
+  ],
+  "canary_requests": 141,
+  "canary_5xx": 2,
+  "traffic": "normal",
+  "release": "healthy",
+  "run": 0
+ },
+ {
+  "policy": "evidence",
+  "phase": "Promoted",
+  "seconds": 91.4,
+  "decisions": [
+   [
+    "set_weight",
+    0
+   ],
+   [
+    "advance",
+    1
+   ],
+   [
+    "advance",
+    2
+   ],
+   [
+    "promote",
+    2
+   ]
+  ],
+  "canary_requests": 251,
+  "canary_5xx": 3,
+  "traffic": "normal",
+  "release": "healthy",
+  "run": 0
+ },
+ {
+  "policy": "fixed",
+  "phase": "RolledBack",
+  "seconds": 26.6,
+  "decisions": [
+   [
+    "set_weight",
+    0
+   ],
+   [
+    "rollback",
+    0
+   ]
+  ],
+  "canary_requests": 20,
+  "canary_5xx": 7,
+  "traffic": "normal",
+  "release": "faulty",
+  "run": 0
+ },
+ {
+  "policy": "evidence",
+  "phase": "RolledBack",
+  "seconds": 25.6,
+  "decisions": [
+   [
+    "set_weight",
+    0
+   ],
+   [
+    "rollback",
+    0
+   ]
+  ],
+  "canary_requests": 19,
+  "canary_5xx": 4,
+  "traffic": "normal",
+  "release": "faulty",
+  "run": 0
+ },
+ {
+  "policy": "fixed",
+  "phase": "Promoted",
+  "seconds": 132.2,
+  "decisions": [
+   [
+    "set_weight",
+    0
+   ],
+   [
+    "advance",
+    1
+   ],
+   [
+    "advance",
+    2
+   ],
+   [
+    "promote",
+    2
+   ]
+  ],
+  "canary_requests": 61,
+  "canary_5xx": 1,
+  "traffic": "low",
+  "release": "healthy",
+  "run": 0
+ },
+ {
+  "policy": "evidence",
+  "phase": "Paused",
+  "seconds": 121.7,
+  "decisions": [
+   [
+    "set_weight",
+    0
+   ],
+   [
+    "pause",
+    0
+   ]
+  ],
+  "canary_requests": 25,
+  "canary_5xx": 0,
+  "traffic": "low",
+  "release": "healthy",
+  "run": 0
+ },
+ {
+  "policy": "fixed",
+  "phase": "RolledBack",
+  "seconds": 102.5,
+  "decisions": [
+   [
+    "set_weight",
+    0
+   ],
+   [
+    "rollback",
+    0
+   ]
+  ],
+  "canary_requests": 20,
+  "canary_5xx": 3,
+  "traffic": "low",
+  "release": "faulty",
+  "run": 0
+ },
+ {
+  "policy": "evidence",
+  "phase": "Paused",
+  "seconds": 121.5,
+  "decisions": [
+   [
+    "set_weight",
+    0
+   ],
+   [
+    "pause",
+    0
+   ]
+  ],
+  "canary_requests": 24,
+  "canary_5xx": 4,
+  "traffic": "low",
+  "release": "faulty",
+  "run": 0
+ }
+]
