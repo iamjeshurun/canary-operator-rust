@@ -10,3 +10,4 @@ spec:
   metrics: {errorRate: 0.05, p95Ms: 500}
   policy: fixed
   deadlineS: 600
+  stepIntervalS: 3600   # M1 holds at the first step

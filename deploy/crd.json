@@ -61,6 +61,13 @@
                     ],
                     "type": "object"
                   },
+                  "minRequests": {
+                    "default": 20,
+                    "description": "Canary requests a step must observe before any decision (fixed policy).",
+                    "format": "uint64",
+                    "minimum": 0.0,
+                    "type": "integer"
+                  },
                   "policy": {
                     "default": "fixed",
                     "enum": [
@@ -71,6 +78,13 @@
                   },
                   "stableImage": {
                     "type": "string"
+                  },
+                  "stepIntervalS": {
+                    "default": 30,
+                    "description": "Minimum healthy time at each step before advancing.",
+                    "format": "uint64",
+                    "minimum": 0.0,
+                    "type": "integer"
                   },
                   "steps": {
                     "description": "Canary traffic percentages, in order. Each must be 1..=100 and strictly increasing.",
@@ -95,6 +109,29 @@
               "status": {
                 "nullable": true,
                 "properties": {
+                  "baseline": {
+                    "default": {
+                      "errors": 0,
+                      "requests": 0
+                    },
+                    "properties": {
+                      "errors": {
+                        "format": "uint64",
+                        "minimum": 0.0,
+                        "type": "integer"
+                      },
+                      "requests": {
+                        "format": "uint64",
+                        "minimum": 0.0,
+                        "type": "integer"
+                      }
+                    },
+                    "required": [
+                      "errors",
+                      "requests"
+                    ],
+                    "type": "object"
+                  },
                   "canaryWeight": {
                     "format": "uint8",
                     "maximum": 255.0,
@@ -146,6 +183,11 @@
                     "format": "uint",
                     "minimum": 0.0,
                     "type": "integer"
+                  },
+                  "stepStartedAt": {
+                    "default": "",
+                    "description": "When the current step began (RFC 3339) and the canary counters at that moment.",
+                    "type": "string"
                   }
                 },
                 "required": [

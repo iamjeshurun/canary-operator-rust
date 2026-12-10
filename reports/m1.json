@@ -14,9 +14,9 @@
       "r001:201": 950,
       "r002:201": 50
     },
-    "elapsed_s": 124.93,
-    "p50_ms": 32.6,
-    "p95_ms": 54.9,
+    "elapsed_s": 124.92,
+    "p50_ms": 32.4,
+    "p95_ms": 39.0,
     "requests": 1000,
     "target_rate": 8.0,
     "workload": {
@@ -27,12 +27,17 @@
   "note": "under replayed load on local k3s; same image for both releases",
   "passed": true,
   "rollout_status": {
+    "baseline": {
+      "errors": 4,
+      "requests": 20
+    },
     "canaryWeight": 5,
     "decisions": [
       {
         "action": "set_weight",
-        "at": "2026-12-10T22:46:00.904461+00:00",
+        "at": "2026-12-10T22:59:54.429495+00:00",
         "evidence": {
+          "baselineKnown": true,
           "canary": "r002",
           "canaryWeight": 5,
           "stable": "r001"
@@ -43,7 +48,8 @@
     ],
     "observedGeneration": 1,
     "phase": "Progressing",
-    "step": 0
+    "step": 0,
+    "stepStartedAt": "2026-12-10T22:59:54.429495+00:00"
   },
   "traefik_weights": {
     "insightpulse-canary": 5,

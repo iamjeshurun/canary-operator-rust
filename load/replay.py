@@ -10,14 +10,14 @@ from concurrent.futures import ThreadPoolExecutor
 
 def send(url: str, body: bytes):
     req = urllib.request.Request(url + "/api/v1/analyze", data=body, headers={"Content-Type": "application/json"})
-    started = time.monotonic()
+    sent_at, started = time.time(), time.monotonic()
     try:
         with urllib.request.urlopen(req, timeout=10) as r:
-            return r.headers.get("X-Model-Release", "unknown"), r.status, time.monotonic() - started
+            return r.headers.get("X-Model-Release", "unknown"), r.status, time.monotonic() - started, sent_at
     except urllib.error.HTTPError as e:
-        return e.headers.get("X-Model-Release", "unknown"), e.code, time.monotonic() - started
+        return e.headers.get("X-Model-Release", "unknown"), e.code, time.monotonic() - started, sent_at
     except OSError:
-        return "error", 0, time.monotonic() - started
+        return "error", 0, time.monotonic() - started, sent_at
 
 
 def main() -> None:
@@ -27,6 +27,7 @@ def main() -> None:
     p.add_argument("--rate", type=float, default=50.0)
     p.add_argument("--file", default="load/requests.jsonl")
     p.add_argument("--out")
+    p.add_argument("--timeline", action="store_true", help="include [unix_time, release, status] per request")
     a = p.parse_args()
     bodies = [line.encode() for line in open(a.file) if line.strip()]
     results = []
@@ -42,16 +43,18 @@ def main() -> None:
         for f in futures:
             results.append(f.result())
     elapsed = time.monotonic() - start
-    by_release = collections.Counter(r for r, _, _ in results)
-    by_status = collections.Counter(f"{r}:{s}" for r, s, _ in results)
-    lat = sorted(t * 1000 for _, _, t in results)
+    by_release = collections.Counter(r for r, _, _, _ in results)
+    by_status = collections.Counter(f"{r}:{s}" for r, s, _, _ in results)
+    lat = sorted(t * 1000 for _, _, t, _ in results)
     out = {"requests": a.requests, "target_rate": a.rate, "elapsed_s": round(elapsed, 2),
            "by_release": dict(sorted(by_release.items())), "by_release_status": dict(sorted(by_status.items())),
            "p50_ms": round(lat[len(lat) // 2], 1), "p95_ms": round(lat[int(len(lat) * .95) - 1], 1),
            "workload": {"file": a.file, "distinct_bodies": len(bodies)}}
+    if a.timeline:
+        out["timeline"] = [[round(at, 3), r, st] for r, st, _, at in results]
     if a.out:
         json.dump(out, open(a.out, "w"), indent=2, sort_keys=True)
-    print(json.dumps(out, indent=2, sort_keys=True))
+    print(json.dumps({k: v for k, v in out.items() if k != "timeline"}, indent=2, sort_keys=True))
 
 
 if __name__ == "__main__":

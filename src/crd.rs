@@ -24,7 +24,16 @@ pub struct RolloutSpec {
     #[serde(default)]
     pub policy: Policy,
     pub deadline_s: u64,
+    /// Minimum healthy time at each step before advancing.
+    #[serde(default = "default_step_interval")]
+    pub step_interval_s: u64,
+    /// Canary requests a step must observe before any decision (fixed policy).
+    #[serde(default = "default_min_requests")]
+    pub min_requests: u64,
 }
+
+fn default_step_interval() -> u64 { 30 }
+fn default_min_requests() -> u64 { 20 }
 
 #[derive(Deserialize, Serialize, Clone, Debug, JsonSchema)]
 #[serde(rename_all = "camelCase")]
@@ -49,6 +58,11 @@ pub struct RolloutStatus {
     pub canary_weight: u8,
     /// metadata.generation this status was computed for.
     pub observed_generation: i64,
+    /// When the current step began (RFC 3339) and the canary counters at that moment.
+    #[serde(default)]
+    pub step_started_at: String,
+    #[serde(default)]
+    pub baseline: crate::metrics::Counts,
     pub decisions: Vec<Decision>,
 }
 
@@ -103,6 +117,8 @@ mod tests {
             metrics: MetricThresholds { error_rate: 0.05, p95_ms: 500.0 },
             policy: Policy::Fixed,
             deadline_s: 600,
+            step_interval_s: 30,
+            min_requests: 20,
         }
     }
 
