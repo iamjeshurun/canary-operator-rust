@@ -1,0 +1,176 @@
+{
+  "apiVersion": "apiextensions.k8s.io/v1",
+  "kind": "CustomResourceDefinition",
+  "metadata": {
+    "name": "rollouts.canary.flagship.dev"
+  },
+  "spec": {
+    "group": "canary.flagship.dev",
+    "names": {
+      "kind": "Rollout",
+      "plural": "rollouts",
+      "shortNames": [
+        "ro"
+      ],
+      "singular": "rollout"
+    },
+    "scope": "Namespaced",
+    "versions": [
+      {
+        "additionalPrinterColumns": [
+          {
+            "jsonPath": ".status.phase",
+            "name": "Phase",
+            "type": "string"
+          },
+          {
+            "jsonPath": ".status.canaryWeight",
+            "name": "Weight",
+            "type": "integer"
+          }
+        ],
+        "name": "v1alpha1",
+        "schema": {
+          "openAPIV3Schema": {
+            "description": "Auto-generated derived type for RolloutSpec via `CustomResource`",
+            "properties": {
+              "spec": {
+                "properties": {
+                  "canaryImage": {
+                    "type": "string"
+                  },
+                  "deadlineS": {
+                    "format": "uint64",
+                    "minimum": 0.0,
+                    "type": "integer"
+                  },
+                  "metrics": {
+                    "properties": {
+                      "errorRate": {
+                        "format": "double",
+                        "type": "number"
+                      },
+                      "p95Ms": {
+                        "format": "double",
+                        "type": "number"
+                      }
+                    },
+                    "required": [
+                      "errorRate",
+                      "p95Ms"
+                    ],
+                    "type": "object"
+                  },
+                  "policy": {
+                    "default": "fixed",
+                    "enum": [
+                      "fixed",
+                      "evidence"
+                    ],
+                    "type": "string"
+                  },
+                  "stableImage": {
+                    "type": "string"
+                  },
+                  "steps": {
+                    "description": "Canary traffic percentages, in order. Each must be 1..=100 and strictly increasing.",
+                    "items": {
+                      "format": "uint8",
+                      "maximum": 255.0,
+                      "minimum": 0.0,
+                      "type": "integer"
+                    },
+                    "type": "array"
+                  }
+                },
+                "required": [
+                  "canaryImage",
+                  "deadlineS",
+                  "metrics",
+                  "stableImage",
+                  "steps"
+                ],
+                "type": "object"
+              },
+              "status": {
+                "nullable": true,
+                "properties": {
+                  "canaryWeight": {
+                    "format": "uint8",
+                    "maximum": 255.0,
+                    "minimum": 0.0,
+                    "type": "integer"
+                  },
+                  "decisions": {
+                    "items": {
+                      "properties": {
+                        "action": {
+                          "type": "string"
+                        },
+                        "at": {
+                          "type": "string"
+                        },
+                        "evidence": {
+                          "type": "object",
+                          "x-kubernetes-preserve-unknown-fields": true
+                        },
+                        "reason": {
+                          "type": "string"
+                        },
+                        "step": {
+                          "format": "uint",
+                          "minimum": 0.0,
+                          "type": "integer"
+                        }
+                      },
+                      "required": [
+                        "action",
+                        "at",
+                        "evidence",
+                        "reason",
+                        "step"
+                      ],
+                      "type": "object"
+                    },
+                    "type": "array"
+                  },
+                  "observedGeneration": {
+                    "description": "metadata.generation this status was computed for.",
+                    "format": "int64",
+                    "type": "integer"
+                  },
+                  "phase": {
+                    "type": "string"
+                  },
+                  "step": {
+                    "format": "uint",
+                    "minimum": 0.0,
+                    "type": "integer"
+                  }
+                },
+                "required": [
+                  "canaryWeight",
+                  "decisions",
+                  "observedGeneration",
+                  "phase",
+                  "step"
+                ],
+                "type": "object"
+              }
+            },
+            "required": [
+              "spec"
+            ],
+            "title": "Rollout",
+            "type": "object"
+          }
+        },
+        "served": true,
+        "storage": true,
+        "subresources": {
+          "status": {}
+        }
+      }
+    ]
+  }
+}

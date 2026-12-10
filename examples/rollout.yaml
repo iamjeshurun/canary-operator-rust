@@ -1,0 +1,12 @@
+apiVersion: canary.flagship.dev/v1alpha1
+kind: Rollout
+metadata:
+  name: insightpulse
+  namespace: default
+spec:
+  stableImage: insightpulse:r001
+  canaryImage: insightpulse:r002
+  steps: [5, 25, 50, 100]
+  metrics: {errorRate: 0.05, p95Ms: 500}
+  policy: fixed
+  deadlineS: 600

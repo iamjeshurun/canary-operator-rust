@@ -1,0 +1,1 @@
+Use SPEC.md for milestones and STATUS.md for verified results. Keep the shared contract and fixtures synchronized across the two services. Run the Makefile verification on a dedicated instance. Record actual outcomes and remaining gaps before updating status.

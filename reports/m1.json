@@ -1,0 +1,52 @@
+{
+  "checks": {
+    "all_requests_attributed": true,
+    "canary_share_near_5pct": true,
+    "status_step0_weight5": true,
+    "traefik_weights_95_5": true
+  },
+  "load": {
+    "by_release": {
+      "r001": 950,
+      "r002": 50
+    },
+    "by_release_status": {
+      "r001:201": 950,
+      "r002:201": 50
+    },
+    "elapsed_s": 124.93,
+    "p50_ms": 32.6,
+    "p95_ms": 54.9,
+    "requests": 1000,
+    "target_rate": 8.0,
+    "workload": {
+      "distinct_bodies": 40,
+      "file": "load/requests.jsonl"
+    }
+  },
+  "note": "under replayed load on local k3s; same image for both releases",
+  "passed": true,
+  "rollout_status": {
+    "canaryWeight": 5,
+    "decisions": [
+      {
+        "action": "set_weight",
+        "at": "2026-12-10T22:46:00.904461+00:00",
+        "evidence": {
+          "canary": "r002",
+          "canaryWeight": 5,
+          "stable": "r001"
+        },
+        "reason": "generation 1: start at first step",
+        "step": 0
+      }
+    ],
+    "observedGeneration": 1,
+    "phase": "Progressing",
+    "step": 0
+  },
+  "traefik_weights": {
+    "insightpulse-canary": 5,
+    "insightpulse-stable": 95
+  }
+}

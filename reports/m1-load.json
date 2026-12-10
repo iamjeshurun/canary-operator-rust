@@ -1,0 +1,19 @@
+{
+  "by_release": {
+    "r001": 950,
+    "r002": 50
+  },
+  "by_release_status": {
+    "r001:201": 950,
+    "r002:201": 50
+  },
+  "elapsed_s": 124.93,
+  "p50_ms": 32.6,
+  "p95_ms": 54.9,
+  "requests": 1000,
+  "target_rate": 8.0,
+  "workload": {
+    "distinct_bodies": 40,
+    "file": "load/requests.jsonl"
+  }
+}
