@@ -21,7 +21,7 @@ async fn main() -> anyhow::Result<()> {
     tracing::info!("canary-operator watching Rollouts");
     Controller::new(rollouts, watcher::Config::default())
         .shutdown_on_signal()
-        .run(reconcile::reconcile, reconcile::error_policy, Arc::new(reconcile::Ctx { client }))
+        .run(reconcile::reconcile, reconcile::error_policy, Arc::new(reconcile::Ctx { client, lagged: metrics::Lagged::from_env() }))
         .for_each(|res| async move {
             match res {
                 Ok((obj, _)) => tracing::info!(rollout = %obj.name, "reconciled"),

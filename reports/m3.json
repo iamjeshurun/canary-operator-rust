@@ -1,0 +1,132 @@
+{
+  "checks": {
+    "a_each_step_once_in_order": true,
+    "a_killed_at_step1_and_resumed": true,
+    "a_promoted": true,
+    "b_hold_reason_logged": true,
+    "b_no_action_on_stale_metrics": true,
+    "b_rollback_once_fresh": true
+  },
+  "fresh_rollback": {
+    "action": "rollback",
+    "at": "2026-12-10T23:14:19.433367+00:00",
+    "evidence": {
+      "elapsedS": 85,
+      "errorRateThreshold": 0.05,
+      "minRequests": 20,
+      "window": {
+        "errors": 6,
+        "requests": 37
+      }
+    },
+    "reason": "canary 5xx rate 6/37 exceeds 0.05",
+    "step": 0
+  },
+  "killed_at": "2026-12-10T23:08:26Z",
+  "lagged_load": {
+    "r001:201": 608,
+    "r002-faulty:201": 26,
+    "r002-faulty:500": 6
+  },
+  "lagged_status": {
+    "baseline": {
+      "errors": 0,
+      "requests": 0
+    },
+    "canaryWeight": 5,
+    "decisions": [
+      {
+        "action": "set_weight",
+        "at": "2026-12-10T23:12:54.250976+00:00",
+        "evidence": {
+          "baselineKnown": false,
+          "canary": "r002-faulty",
+          "canaryWeight": 5,
+          "stable": "r001"
+        },
+        "reason": "generation 1: start at first step",
+        "step": 0
+      }
+    ],
+    "observedGeneration": 1,
+    "phase": "Progressing",
+    "step": 0,
+    "stepStartedAt": "2026-12-10T23:12:54.250976+00:00"
+  },
+  "note": "under replayed load on local k3s; operator runs as a host process (SIGKILL), not an in-cluster pod",
+  "passed": true,
+  "restart_decisions": [
+    {
+      "action": "set_weight",
+      "at": "2026-12-10T23:08:05.948803+00:00",
+      "evidence": {
+        "baselineKnown": true,
+        "canary": "r002",
+        "canaryWeight": 5,
+        "stable": "r001"
+      },
+      "reason": "generation 1: start at first step",
+      "step": 0
+    },
+    {
+      "action": "advance",
+      "at": "2026-12-10T23:08:26.262672+00:00",
+      "evidence": {
+        "elapsedS": 20,
+        "errorRateThreshold": 0.05,
+        "minRequests": 10,
+        "window": {
+          "errors": 0,
+          "requests": 15
+        }
+      },
+      "reason": "healthy for 20s; canary weight 25",
+      "step": 1
+    },
+    {
+      "action": "advance",
+      "at": "2026-12-10T23:08:47.260683+00:00",
+      "evidence": {
+        "elapsedS": 20,
+        "errorRateThreshold": 0.05,
+        "minRequests": 10,
+        "window": {
+          "errors": 0,
+          "requests": 42
+        }
+      },
+      "reason": "healthy for 20s; canary weight 50",
+      "step": 2
+    },
+    {
+      "action": "advance",
+      "at": "2026-12-10T23:09:07.520612+00:00",
+      "evidence": {
+        "elapsedS": 20,
+        "errorRateThreshold": 0.05,
+        "minRequests": 10,
+        "window": {
+          "errors": 0,
+          "requests": 80
+        }
+      },
+      "reason": "healthy for 20s; canary weight 100",
+      "step": 3
+    },
+    {
+      "action": "promote",
+      "at": "2026-12-10T23:09:27.772190+00:00",
+      "evidence": {
+        "elapsedS": 20,
+        "errorRateThreshold": 0.05,
+        "minRequests": 10,
+        "window": {
+          "errors": 0,
+          "requests": 161
+        }
+      },
+      "reason": "healthy at final step for 20s",
+      "step": 3
+    }
+  ]
+}

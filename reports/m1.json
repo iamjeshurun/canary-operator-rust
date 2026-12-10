@@ -14,9 +14,9 @@
       "r001:201": 950,
       "r002:201": 50
     },
-    "elapsed_s": 124.92,
-    "p50_ms": 32.4,
-    "p95_ms": 39.0,
+    "elapsed_s": 124.93,
+    "p50_ms": 33.5,
+    "p95_ms": 63.9,
     "requests": 1000,
     "target_rate": 8.0,
     "workload": {
@@ -28,14 +28,14 @@
   "passed": true,
   "rollout_status": {
     "baseline": {
-      "errors": 4,
-      "requests": 20
+      "errors": 6,
+      "requests": 37
     },
     "canaryWeight": 5,
     "decisions": [
       {
         "action": "set_weight",
-        "at": "2026-12-10T22:59:54.429495+00:00",
+        "at": "2026-12-10T23:16:31.761386+00:00",
         "evidence": {
           "baselineKnown": true,
           "canary": "r002",
@@ -49,7 +49,7 @@
     "observedGeneration": 1,
     "phase": "Progressing",
     "step": 0,
-    "stepStartedAt": "2026-12-10T22:59:54.429495+00:00"
+    "stepStartedAt": "2026-12-10T23:16:31.761386+00:00"
   },
   "traefik_weights": {
     "insightpulse-canary": 5,

@@ -1,0 +1,20 @@
+{
+  "by_release": {
+    "r001": 608,
+    "r002-faulty": 32
+  },
+  "by_release_status": {
+    "r001:201": 608,
+    "r002-faulty:201": 26,
+    "r002-faulty:500": 6
+  },
+  "elapsed_s": 79.92,
+  "p50_ms": 31.6,
+  "p95_ms": 40.4,
+  "requests": 640,
+  "target_rate": 8.0,
+  "workload": {
+    "distinct_bodies": 40,
+    "file": "load/requests.jsonl"
+  }
+}

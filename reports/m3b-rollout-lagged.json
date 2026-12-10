@@ -1,0 +1,59 @@
+{
+    "apiVersion": "canary.flagship.dev/v1alpha1",
+    "kind": "Rollout",
+    "metadata": {
+        "annotations": {
+            "kubectl.kubernetes.io/last-applied-configuration": "{\"apiVersion\":\"canary.flagship.dev/v1alpha1\",\"kind\":\"Rollout\",\"metadata\":{\"annotations\":{},\"name\":\"insightpulse\",\"namespace\":\"default\"},\"spec\":{\"canaryImage\":\"insightpulse:r002-faulty\",\"deadlineS\":600,\"metrics\":{\"errorRate\":0.05,\"p95Ms\":500},\"minRequests\":20,\"policy\":\"fixed\",\"stableImage\":\"insightpulse:r001\",\"stepIntervalS\":30,\"steps\":[5,25,50,100]}}\n"
+        },
+        "creationTimestamp": "2026-12-10T23:12:54Z",
+        "generation": 1,
+        "name": "insightpulse",
+        "namespace": "default",
+        "resourceVersion": "2413",
+        "uid": "3af2bb53-c9b3-4096-a35c-d0b87a335ce2"
+    },
+    "spec": {
+        "canaryImage": "insightpulse:r002-faulty",
+        "deadlineS": 600,
+        "maxMetricAgeS": 15,
+        "metrics": {
+            "errorRate": 0.05,
+            "p95Ms": 500
+        },
+        "minRequests": 20,
+        "policy": "fixed",
+        "stableImage": "insightpulse:r001",
+        "stepIntervalS": 30,
+        "steps": [
+            5,
+            25,
+            50,
+            100
+        ]
+    },
+    "status": {
+        "baseline": {
+            "errors": 0,
+            "requests": 0
+        },
+        "canaryWeight": 5,
+        "decisions": [
+            {
+                "action": "set_weight",
+                "at": "2026-12-10T23:12:54.250976+00:00",
+                "evidence": {
+                    "baselineKnown": false,
+                    "canary": "r002-faulty",
+                    "canaryWeight": 5,
+                    "stable": "r001"
+                },
+                "reason": "generation 1: start at first step",
+                "step": 0
+            }
+        ],
+        "observedGeneration": 1,
+        "phase": "Progressing",
+        "step": 0,
+        "stepStartedAt": "2026-12-10T23:12:54.250976+00:00"
+    }
+}

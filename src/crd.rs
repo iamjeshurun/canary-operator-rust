@@ -30,7 +30,12 @@ pub struct RolloutSpec {
     /// Canary requests a step must observe before any decision (fixed policy).
     #[serde(default = "default_min_requests")]
     pub min_requests: u64,
+    /// Metrics older than this are stale: the operator holds instead of acting on them.
+    #[serde(default = "default_max_metric_age")]
+    pub max_metric_age_s: u64,
 }
+
+fn default_max_metric_age() -> u64 { 15 }
 
 fn default_step_interval() -> u64 { 30 }
 fn default_min_requests() -> u64 { 20 }
@@ -119,6 +124,7 @@ mod tests {
             deadline_s: 600,
             step_interval_s: 30,
             min_requests: 20,
+            max_metric_age_s: 15,
         }
     }
 

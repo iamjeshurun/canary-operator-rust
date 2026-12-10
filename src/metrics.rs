@@ -40,6 +40,38 @@ pub fn parse(text: &str, service: &str) -> Counts {
     c
 }
 
+/// One scrape result and when it was taken.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Sample {
+    pub counts: Counts,
+    pub observed_at: chrono::DateTime<chrono::Utc>,
+}
+
+/// Test-only scrape lag (METRICS_LAG_S): hand out the newest sample at least `lag` old, as a slow
+/// metrics pipeline would. With no lag this is the latest scrape.
+#[derive(Default)]
+pub struct Lagged {
+    lag_s: i64,
+    samples: std::sync::Mutex<std::collections::VecDeque<Sample>>,
+}
+
+impl Lagged {
+    pub fn from_env() -> Self {
+        let lag_s = std::env::var("METRICS_LAG_S").ok().and_then(|v| v.parse().ok()).unwrap_or(0);
+        Lagged { lag_s, samples: Default::default() }
+    }
+
+    pub fn push_and_get(&self, sample: Sample) -> Option<Sample> {
+        let mut q = self.samples.lock().unwrap();
+        q.push_back(sample);
+        let cutoff = sample.observed_at - chrono::Duration::seconds(self.lag_s);
+        while q.len() > 1 && q[1].observed_at <= cutoff {
+            q.pop_front();
+        }
+        q.front().copied().filter(|s| s.observed_at <= cutoff)
+    }
+}
+
 pub fn canary_service(namespace: &str, rollout: &str) -> String {
     format!("{namespace}-{rollout}-canary-8000@kubernetescrd")
 }
@@ -69,6 +101,20 @@ traefik_service_requests_total{code="404",method="GET",protocol="http",service="
     fn counts_only_the_named_service_and_5xx_as_errors() {
         let c = parse(SAMPLE, &canary_service("default", "ip"));
         assert_eq!(c, Counts { requests: 55, errors: 12 });
+    }
+
+    #[test]
+    fn lag_returns_only_samples_at_least_lag_old() {
+        use chrono::TimeZone;
+        let t = |s| chrono::Utc.with_ymd_and_hms(2026, 12, 10, 0, 0, 0).unwrap() + chrono::Duration::seconds(s);
+        let at = |s, n| Sample { counts: Counts { requests: n, errors: 0 }, observed_at: t(s) };
+        let lagged = Lagged { lag_s: 30, samples: Default::default() };
+        assert_eq!(lagged.push_and_get(at(0, 1)), None);
+        assert_eq!(lagged.push_and_get(at(20, 2)), None);
+        assert_eq!(lagged.push_and_get(at(31, 3)), Some(at(0, 1)));
+        assert_eq!(lagged.push_and_get(at(55, 4)), Some(at(20, 2)));
+        let none = Lagged::default();
+        assert_eq!(none.push_and_get(at(5, 9)), Some(at(5, 9)));
     }
 
     #[test]

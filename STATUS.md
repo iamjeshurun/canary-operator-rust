@@ -36,3 +36,16 @@ The rollback decision's evidence window was 4 errors in 20 canary requests. Thos
 All of this is under replayed load on local k3s with a single replica per release.
 
 Next: M3, operator restart mid-rollout and delayed/stale metrics.
+
+## M3 · survives restarts and delayed metrics: done (December 10, 2026)
+
+- **Restart:** all rollout state (step, weight, step start time, counter baseline, decisions) lives in the Rollout status, so a new operator process recomputes from that status alone. A decision is appended only in the same status patch that moves the step.
+- **Stale metrics:** each scrape is a timestamped sample. A sample older than `maxMetricAgeS` (default 15 s) never triggers an action; the operator logs `hold … stale metrics: Ns old`. `METRICS_LAG_S` (test only) makes the operator use samples at least that old, simulating a slow metrics pipeline.
+
+`make m3` passed (8 min 18 s end to end):
+- **(a) Restart:** healthy canary, steps 5/25/50/100, 20 s interval, min 10 requests. The operator was SIGKILLed at 23:08:26Z, right after advancing to step 1. Its status did not change during the 15 s it was down. The restarted process advanced at 23:08:47 (21 s after step 1 began), 23:09:07 and 23:09:27, then promoted. The decision log is exactly set_weight(0), advance(1), advance(2), advance(3), promote(3): no step skipped or repeated.
+- **(b) Stale metrics:** with a faulty canary (FAULT=errors:0.2) and 30 s of injected lag, the operator logged 11 stale-metric holds and took no action. Phase stayed Progressing, with only the initial decision. That cost exposure: in the 80 s lagged replay, 32 requests reached the faulty canary and 6 failed. After a restart without lag, it rolled back on fresh data (6/37 5xx).
+
+Limits: the operator runs as a host process killed with SIGKILL, not as an in-cluster pod (no image or RBAC manifests yet). The lag buffer is shared by all rollouts in one process. Everything above is under replayed load on local k3s with one replica per release. `cargo test`: 15 pass. On the M3 code, `make m1` passes again (950/50). `make m2` passes again: rollback 45.6 s after start and 36.1 s after the first bad response, with 15 requests exposed, 2 of them 5xx. The error count differs from the earlier runs' 4 because the fault is random.
+
+Next: M4, fixed vs evidence policy over N paired runs.
