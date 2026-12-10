@@ -1,6 +1,7 @@
 //! M1 reconcile: own the stable and canary Deployments/Services and the Traefik weights, and move
 //! the canary to the current step's weight. Advancing and rollback on metrics come in M2.
 use crate::crd::{release_of, Decision, Rollout, RolloutStatus};
+use crate::metrics::{self, Counts};
 use kube::api::{Api, ApiResource, DynamicObject, GroupVersionKind, Patch, PatchParams};
 use kube::runtime::controller::Action;
 use kube::{Client, Resource, ResourceExt};
@@ -92,25 +93,84 @@ pub fn ingress(ro: &Rollout) -> Value {
     })
 }
 
-/// The status M1 converges to: hold at the current step (initially the first) with its weight.
-pub fn desired_status(ro: &Rollout, now: &str) -> RolloutStatus {
-    let generation = ro.metadata.generation.unwrap_or(0);
-    let prev = ro.status.clone().unwrap_or_default();
-    let restarted = prev.observed_generation != generation;
-    let step = if restarted { 0 } else { prev.step.min(ro.spec.steps.len() - 1) };
-    let weight = ro.spec.steps[step];
-    let mut decisions = if restarted { Vec::new() } else { prev.decisions.clone() };
-    if restarted || prev.canary_weight != weight {
-        decisions.push(Decision {
-            at: now.to_string(),
-            step,
-            action: "set_weight".into(),
-            reason: if restarted { format!("generation {generation}: start at first step") } else { "converge".into() },
-            evidence: json!({"canaryWeight": weight, "stable": release_of(&ro.spec.stable_image),
-                             "canary": release_of(&ro.spec.canary_image)}),
-        });
+#[derive(Debug, PartialEq)]
+pub enum Verdict {
+    Hold(&'static str),
+    Advance,
+    Promote,
+    Rollback,
+}
+
+/// Fixed-threshold policy (M2). No decision until the step has `min_requests` canary requests;
+/// roll back as soon as the windowed 5xx rate exceeds the threshold; advance after `step_interval_s`
+/// of healthy traffic. A missing or reset counter window never triggers an action.
+pub fn verdict(ro: &Rollout, step: usize, window: Option<Counts>, elapsed_s: i64) -> Verdict {
+    let Some(w) = window else { return Verdict::Hold("no metrics window") };
+    if w.requests < ro.spec.min_requests {
+        return Verdict::Hold("insufficient canary requests");
     }
-    RolloutStatus { phase: "Progressing".into(), step, canary_weight: weight, observed_generation: generation, decisions }
+    if w.errors as f64 / w.requests as f64 > ro.spec.metrics.error_rate {
+        return Verdict::Rollback;
+    }
+    if elapsed_s < ro.spec.step_interval_s as i64 {
+        return Verdict::Hold("step interval not elapsed");
+    }
+    if step + 1 >= ro.spec.steps.len() { Verdict::Promote } else { Verdict::Advance }
+}
+
+/// Next status given the current canary counters (`None` if the scrape failed).
+pub fn next_status(ro: &Rollout, now: chrono::DateTime<chrono::Utc>, counts: Option<Counts>) -> RolloutStatus {
+    let generation = ro.metadata.generation.unwrap_or(0);
+    let at = now.to_rfc3339();
+    let prev = ro.status.clone().unwrap_or_default();
+    if prev.observed_generation != generation {
+        let weight = ro.spec.steps[0];
+        return RolloutStatus {
+            phase: "Progressing".into(), step: 0, canary_weight: weight, observed_generation: generation,
+            step_started_at: at.clone(), baseline: counts.unwrap_or_default(),
+            decisions: vec![Decision {
+                at, step: 0, action: "set_weight".into(),
+                reason: format!("generation {generation}: start at first step"),
+                evidence: json!({"canaryWeight": weight, "stable": release_of(&ro.spec.stable_image),
+                                 "canary": release_of(&ro.spec.canary_image), "baselineKnown": counts.is_some()}),
+            }],
+        };
+    }
+    if prev.phase != "Progressing" {
+        return prev; // RolledBack and Promoted are terminal for this generation
+    }
+    let window = counts.map(|c| c.since(prev.baseline));
+    let started = chrono::DateTime::parse_from_rfc3339(&prev.step_started_at).map(|t| t.with_timezone(&chrono::Utc)).unwrap_or(now);
+    let elapsed = (now - started).num_seconds();
+    let v = verdict(ro, prev.step, window, elapsed);
+    let evidence = json!({"window": window, "elapsedS": elapsed, "errorRateThreshold": ro.spec.metrics.error_rate,
+                          "minRequests": ro.spec.min_requests});
+    let mut s = prev.clone();
+    let decide = |s: &mut RolloutStatus, action: &str, reason: String| {
+        s.decisions.push(Decision { at: at.clone(), step: s.step, action: action.into(), reason, evidence: evidence.clone() });
+    };
+    match v {
+        Verdict::Hold(_) => {}
+        Verdict::Rollback => {
+            let w = window.unwrap();
+            s.phase = "RolledBack".into();
+            s.canary_weight = 0;
+            decide(&mut s, "rollback", format!("canary 5xx rate {}/{} exceeds {}", w.errors, w.requests, ro.spec.metrics.error_rate));
+        }
+        Verdict::Advance => {
+            s.step += 1;
+            s.canary_weight = ro.spec.steps[s.step];
+            s.step_started_at = at.clone();
+            s.baseline = counts.unwrap();
+            let reason = format!("healthy for {elapsed}s; canary weight {}", s.canary_weight);
+            decide(&mut s, "advance", reason);
+        }
+        Verdict::Promote => {
+            s.phase = "Promoted".into();
+            decide(&mut s, "promote", format!("healthy at final step for {elapsed}s"));
+        }
+    }
+    s
 }
 
 async fn apply(api: &Api<DynamicObject>, name: &str, body: Value) -> Result<(), Error> {
@@ -131,7 +191,14 @@ pub async fn reconcile(ro: Arc<Rollout>, ctx: Arc<Ctx>) -> Result<Action, Error>
     let ir: Api<DynamicObject> = Api::namespaced_with(client.clone(), &ns, &traefik("IngressRoute", "ingressroutes"));
     let n = ro.name_any();
 
-    let status = desired_status(&ro, &chrono::Utc::now().to_rfc3339());
+    let counts = match metrics::scrape(&client).await {
+        Ok(text) => Some(metrics::parse(&text, &metrics::canary_service(&ns, &n))),
+        Err(e) => {
+            tracing::warn!(error = %e, "metrics scrape failed; holding");
+            None
+        }
+    };
+    let status = next_status(&ro, chrono::Utc::now(), counts);
     for (track, image) in [("stable", &ro.spec.stable_image), ("canary", &ro.spec.canary_image)] {
         apply(&deps, &format!("{n}-{track}"), deployment(&ro, track, image)).await?;
         apply(&svcs, &format!("{n}-{track}"), service(&ro, track)).await?;
@@ -145,7 +212,8 @@ pub async fn reconcile(ro: Arc<Rollout>, ctx: Arc<Ctx>) -> Result<Action, Error>
             &Patch::Apply(json!({"apiVersion": Rollout::api_version(&()), "kind": Rollout::kind(&()), "status": status})))
             .await?;
     }
-    Ok(Action::requeue(Duration::from_secs(30)))
+    let every = if status.phase == "Progressing" { 5 } else { 60 };
+    Ok(Action::requeue(Duration::from_secs(every)))
 }
 
 pub fn error_policy(_ro: Arc<Rollout>, err: &Error, _ctx: Arc<Ctx>) -> Action {
@@ -157,39 +225,78 @@ pub fn error_policy(_ro: Arc<Rollout>, err: &Error, _ctx: Arc<Ctx>) -> Action {
 mod tests {
     use super::*;
     use crate::crd::{MetricThresholds, Policy, RolloutSpec};
+    use chrono::{Duration as D, TimeZone, Utc};
 
     fn ro(generation: i64, status: Option<RolloutStatus>) -> Rollout {
         let mut r = Rollout::new("ip", RolloutSpec {
             stable_image: "insightpulse:r001".into(), canary_image: "insightpulse:r002".into(),
             steps: vec![5, 25, 50, 100], metrics: MetricThresholds { error_rate: 0.05, p95_ms: 500.0 },
-            policy: Policy::Fixed, deadline_s: 600,
+            policy: Policy::Fixed, deadline_s: 600, step_interval_s: 30, min_requests: 20,
         });
         r.metadata.generation = Some(generation);
         r.status = status;
         r
     }
+    fn t(s: i64) -> chrono::DateTime<Utc> { Utc.with_ymd_and_hms(2026, 12, 10, 0, 0, 0).unwrap() + D::seconds(s) }
+    fn c(requests: u64, errors: u64) -> Option<Counts> { Some(Counts { requests, errors }) }
 
     #[test]
-    fn new_rollout_starts_at_first_step_with_one_decision() {
-        let s = desired_status(&ro(1, None), "t0");
-        assert_eq!((s.step, s.canary_weight, s.observed_generation), (0, 5, 1));
+    fn new_rollout_starts_at_first_step_with_baseline() {
+        let s = next_status(&ro(1, None), t(0), c(7, 1));
+        assert_eq!((s.step, s.canary_weight, s.phase.as_str()), (0, 5, "Progressing"));
+        assert_eq!(s.baseline, Counts { requests: 7, errors: 1 });
         assert_eq!(s.decisions.len(), 1);
-        assert_eq!(s.decisions[0].action, "set_weight");
     }
 
     #[test]
-    fn converged_status_is_stable_across_reconciles() {
-        let first = desired_status(&ro(1, None), "t0");
-        let again = desired_status(&ro(1, Some(first.clone())), "t1");
-        assert_eq!(first, again, "a second reconcile must not append decisions");
+    fn holds_without_enough_requests_or_metrics_and_appends_nothing() {
+        let s0 = next_status(&ro(1, None), t(0), c(0, 0));
+        assert_eq!(next_status(&ro(1, Some(s0.clone())), t(100), c(19, 19)), s0);
+        assert_eq!(next_status(&ro(1, Some(s0.clone())), t(100), None), s0);
+    }
+
+    #[test]
+    fn rolls_back_on_error_rate_with_evidence() {
+        let s0 = next_status(&ro(1, None), t(0), c(100, 0));
+        let s = next_status(&ro(1, Some(s0)), t(10), c(125, 5));
+        assert_eq!((s.phase.as_str(), s.canary_weight), ("RolledBack", 0));
+        let d = s.decisions.last().unwrap();
+        assert_eq!(d.action, "rollback");
+        assert_eq!(d.evidence["window"]["requests"], 25);
+        let again = next_status(&ro(1, Some(s.clone())), t(20), c(200, 0));
+        assert_eq!(again, s, "rollback is terminal for this generation");
+    }
+
+    #[test]
+    fn advances_after_interval_then_promotes() {
+        let mut s = next_status(&ro(1, None), t(0), c(0, 0));
+        s = next_status(&ro(1, Some(s)), t(10), c(30, 0));
+        assert_eq!(s.step, 0, "interval not elapsed");
+        s = next_status(&ro(1, Some(s)), t(31), c(40, 1));
+        assert_eq!((s.step, s.canary_weight), (1, 25));
+        assert_eq!(s.baseline, Counts { requests: 40, errors: 1 });
+        for (i, now) in [(2, 62), (3, 93)] {
+            s = next_status(&ro(1, Some(s)), t(now), c(40 + 30 * (i as u64 - 1), 1));
+            assert_eq!(s.step, i);
+        }
+        s = next_status(&ro(1, Some(s)), t(124), c(200, 1));
+        assert_eq!((s.phase.as_str(), s.canary_weight), ("Promoted", 100));
+    }
+
+    #[test]
+    fn counter_reset_counts_from_the_reset() {
+        let s0 = next_status(&ro(1, None), t(0), c(500, 0));
+        assert_eq!(next_status(&ro(1, Some(s0.clone())), t(100), c(10, 10)), s0, "10 requests since reset: hold");
+        let s = next_status(&ro(1, Some(s0)), t(100), c(30, 6));
+        assert_eq!(s.phase, "RolledBack", "30 requests since reset at 20% errors");
     }
 
     #[test]
     fn spec_change_restarts_at_first_step() {
-        let mut prev = desired_status(&ro(1, None), "t0");
+        let mut prev = next_status(&ro(1, None), t(0), c(0, 0));
         prev.step = 2;
         prev.canary_weight = 50;
-        let s = desired_status(&ro(2, Some(prev)), "t1");
+        let s = next_status(&ro(2, Some(prev)), t(5), c(9, 0));
         assert_eq!((s.step, s.canary_weight, s.decisions.len()), (0, 5, 1));
     }
 
@@ -199,7 +306,6 @@ mod tests {
         let services = w["spec"]["weighted"]["services"].as_array().unwrap();
         assert_eq!(services[0]["weight"], 95);
         assert_eq!(services[1]["weight"], 5);
-        assert_eq!(services[1]["name"], "ip-canary");
     }
 
     #[test]

@@ -1,4 +1,5 @@
 mod crd;
+mod metrics;
 mod reconcile;
 
 use crd::Rollout;

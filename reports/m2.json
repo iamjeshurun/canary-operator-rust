@@ -1,0 +1,94 @@
+{
+  "checks": {
+    "all_requests_attributed": true,
+    "no_canary_traffic_5s_after_rollback": true,
+    "rolled_back": true,
+    "traefik_canary_weight_0": true
+  },
+  "errors_served_by_bad_release": 4,
+  "exposed_after_rollback_plus_5s": 0,
+  "load": {
+    "by_release": {
+      "r001": 1185,
+      "r002-faulty": 15
+    },
+    "by_release_status": {
+      "r001:201": 1185,
+      "r002-faulty:201": 11,
+      "r002-faulty:500": 4
+    },
+    "elapsed_s": 149.92,
+    "p50_ms": 32.3,
+    "p95_ms": 39.9,
+    "requests": 1200,
+    "target_rate": 8.0,
+    "workload": {
+      "distinct_bodies": 40,
+      "file": "load/requests.jsonl"
+    }
+  },
+  "note": "under replayed load on local k3s; canary = same image with FAULT=errors:0.2",
+  "passed": true,
+  "requests_exposed_to_bad_release": 15,
+  "rollback_decision": {
+    "action": "rollback",
+    "at": "2026-12-10T23:03:31.084513+00:00",
+    "evidence": {
+      "elapsedS": 45,
+      "errorRateThreshold": 0.05,
+      "minRequests": 20,
+      "window": {
+        "errors": 4,
+        "requests": 20
+      }
+    },
+    "reason": "canary 5xx rate 4/20 exceeds 0.05",
+    "step": 0
+  },
+  "rollout_status": {
+    "baseline": {
+      "errors": 0,
+      "requests": 55
+    },
+    "canaryWeight": 0,
+    "decisions": [
+      {
+        "action": "set_weight",
+        "at": "2026-12-10T23:02:45.616484+00:00",
+        "evidence": {
+          "baselineKnown": true,
+          "canary": "r002-faulty",
+          "canaryWeight": 5,
+          "stable": "r001"
+        },
+        "reason": "generation 1: start at first step",
+        "step": 0
+      },
+      {
+        "action": "rollback",
+        "at": "2026-12-10T23:03:31.084513+00:00",
+        "evidence": {
+          "elapsedS": 45,
+          "errorRateThreshold": 0.05,
+          "minRequests": 20,
+          "window": {
+            "errors": 4,
+            "requests": 20
+          }
+        },
+        "reason": "canary 5xx rate 4/20 exceeds 0.05",
+        "step": 0
+      }
+    ],
+    "observedGeneration": 1,
+    "phase": "RolledBack",
+    "step": 0,
+    "stepStartedAt": "2026-12-10T23:02:45.616484+00:00"
+  },
+  "seconds_first_bad_response_to_rollback": 35.9,
+  "seconds_rollout_start_to_rollback": 45.5,
+  "traefik_weights": {
+    "insightpulse-canary": 0,
+    "insightpulse-stable": 100
+  }
+}

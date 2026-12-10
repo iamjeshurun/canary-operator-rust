@@ -14,3 +14,25 @@ Findings along the way, all under replayed load on one local single-replica pod:
 - Traefik builds the weighted service from endpoints asynchronously. One run had a single header-less 503 before the canary endpoint registered. m1 now waits until both releases answer through the ingress before replaying.
 
 Next: M2, rollback on `FAULT=errors:0.2`. That needs a metrics source (Prometheus, or the operator counting replay outcomes per release) and the step-advance logic.
+
+## M2 · rollback on regression: done (December 10, 2026)
+
+- **Metrics:** the operator scrapes Traefik's Prometheus endpoint through the Kubernetes API proxy and sums `traefik_service_requests_total` for the canary service, counting 5xx as errors. This is proxy-side attribution, independent of response headers. Each step stores its start time and a counter baseline. If a counter goes backwards (Traefik re-created the series), the current value is taken as the count since the reset, as Prometheus' increase() does. The first m2 run exposed exactly this: the baseline came from an old series, the window stayed undefined, and the operator never acted.
+- **Policy (fixed):** no action until the step has at least `minRequests` (20) canary requests. Roll back when the windowed 5xx rate exceeds `metrics.errorRate` (0.05), setting canary weight 0 and phase RolledBack. Advance after `stepIntervalS` (30 s) of healthy traffic, and promote after the last step. A failed scrape holds and appends no decision. RolledBack and Promoted are terminal for that generation. p95 latency is not evaluated yet.
+- **Fault image:** insightpulse:r002-faulty is the same build with `FAULT=errors:0.2`, which needs InsightPulse PR 7.
+
+`make m2` passed twice (1,200 replayed requests at 8 req/s):
+
+| | run 1 | run 2 |
+|---|---:|---:|
+| rollout start → rollback | 45.5 s | 45.5 s |
+| first bad response → rollback | 36.2 s | 35.9 s |
+| replayed requests served by the bad release | 15 | 15 |
+| of which 5xx | 4 | 4 |
+| canary requests within 5 s after rollback | 0 | 0 |
+
+The rollback decision's evidence window was 4 errors in 20 canary requests. Those 20 include the `/release/current` probes m2 sends before replay to confirm routing, so the window is not replay-only. `make m1` still passes (950/50), with examples/rollout.yaml now holding at the first step (stepIntervalS 3600). `cargo test`: 12 pass.
+
+All of this is under replayed load on local k3s with a single replica per release.
+
+Next: M3, operator restart mid-rollout and delayed/stale metrics.
