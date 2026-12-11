@@ -1,0 +1,34 @@
+N=1 scripts/m4.sh
+deployment.apps/traefik condition met
+{"policy": "fixed", "phase": "Promoted", "seconds": 47.4, "decisions": [["set_weight", 0], ["advance", 1], ["advance", 2], ["promote", 2]], "canary_requests": 146, "canary_5xx": 1, "final_reason": "healthy at final step for 10s", "loadavg_1m": {"start": 11.6, "end": 8.66}, "traffic": "normal", "release": "healthy", "run": 0}
+{"policy": "evidence", "phase": "Promoted", "seconds": 123.2, "decisions": [["set_weight", 0], ["advance", 1], ["advance", 2], ["promote", 2]], "canary_requests": 245, "canary_5xx": 0, "final_reason": "healthy at final step for 10s", "loadavg_1m": {"start": 8.66, "end": 5.74}, "traffic": "normal", "release": "healthy", "run": 0}
+{"policy": "fixed", "phase": "RolledBack", "seconds": 25.9, "decisions": [["set_weight", 0], ["rollback", 0]], "canary_requests": 20, "canary_5xx": 8, "final_reason": "canary 5xx 8/20 (limit 0.08), slower than 500 ms 0/20 vs stable 0/186 (limit +5 points)", "loadavg_1m": {"start": 6.12, "end": 5.91}, "traffic": "normal", "release": "faulty", "run": 0}
+{"policy": "evidence", "phase": "RolledBack", "seconds": 5.4, "decisions": [["set_weight", 0], ["rollback", 0]], "canary_requests": 2, "canary_5xx": 1, "final_reason": "canary 5xx 1/2 (limit 0.08), slower than 500 ms 0/2 vs stable 0/38 (limit +5 points)", "loadavg_1m": {"start": 5.91, "end": 5.76}, "traffic": "normal", "release": "faulty", "run": 0}
+{"policy": "fixed", "phase": "Promoted", "seconds": 133.1, "decisions": [["set_weight", 0], ["advance", 1], ["advance", 2], ["promote", 2]], "canary_requests": 62, "canary_5xx": 0, "final_reason": "healthy at final step for 10s", "loadavg_1m": {"start": 5.1, "end": 2.82}, "traffic": "low", "release": "healthy", "run": 0}
+{"policy": "evidence", "phase": "Paused", "seconds": 122.2, "decisions": [["set_weight", 0], ["pause", 0]], "canary_requests": 25, "canary_5xx": 0, "final_reason": "deadline 120s reached without conclusive evidence", "loadavg_1m": {"start": 2.82, "end": 3.5}, "traffic": "low", "release": "healthy", "run": 0}
+{"policy": "fixed", "phase": "RolledBack", "seconds": 101.6, "decisions": [["set_weight", 0], ["rollback", 0]], "canary_requests": 20, "canary_5xx": 6, "final_reason": "canary 5xx 6/20 (limit 0.08), slower than 500 ms 0/20 vs stable 0/183 (limit +5 points)", "loadavg_1m": {"start": 3.93, "end": 2.75}, "traffic": "low", "release": "faulty", "run": 0}
+{"policy": "evidence", "phase": "RolledBack", "seconds": 16.0, "decisions": [["set_weight", 0], ["rollback", 0]], "canary_requests": 2, "canary_5xx": 1, "final_reason": "canary 5xx 1/2 (limit 0.08), slower than 500 ms 0/2 vs stable 0/29 (limit +5 points)", "loadavg_1m": {"start": 2.75, "end": 2.86}, "traffic": "low", "release": "faulty", "run": 0}
+# M4: fixed vs evidence policy (under replayed load, local k3s)
+
+N = 1 paired runs per cell. Threshold 8% 5xx; background noise 1% on stable and healthy canary;
+faulty canary 20%. Steps 10/50/100, 10 s interval, 120 s deadline, run cap 150 s. Normal 8 req/s, low 2 req/s, fixed request file.
+
+| traffic | canary | policy | promoted | rolled back | paused | unfinished | mean canary requests | mean seconds |
+|---|---|---|---:|---:|---:|---:|---:|---:|
+| low | faulty | evidence | 0 | 1 | 0 | 0 | 2.0 | 16 |
+| low | faulty | fixed | 0 | 1 | 0 | 0 | 20.0 | 102 |
+| low | healthy | evidence | 0 | 0 | 1 | 0 | 25.0 | 122 |
+| low | healthy | fixed | 1 | 0 | 0 | 0 | 62.0 | 133 |
+| normal | faulty | evidence | 0 | 1 | 0 | 0 | 2.0 | 5 |
+| normal | faulty | fixed | 0 | 1 | 0 | 0 | 20.0 | 26 |
+| normal | healthy | evidence | 1 | 0 | 0 | 0 | 245.0 | 123 |
+| normal | healthy | fixed | 1 | 0 | 0 | 0 | 146.0 | 47 |
+
+Host 1-minute load average at run end: median 5.74, max 8.66.
+Latency is judged relative to stable over the same window (canary slow share may exceed stable's by 5 points).
+
+False rollback = healthy canary rolled back. Missed fault = faulty canary promoted.
+Canary requests are Traefik counter deltas per run (proxy-side, header-independent).
+Faults are seeded and keyed on request ID, identical within each pair; Traefik routing is not.
+Not covered: overlapping releases in the comparison (see m4-smoke.json). Per-run data: m4-runs.json.
+smoke_exit=0
