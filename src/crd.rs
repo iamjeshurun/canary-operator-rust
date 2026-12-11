@@ -33,6 +33,10 @@ pub struct RolloutSpec {
     /// Metrics older than this are stale: the operator holds instead of acting on them.
     #[serde(default = "default_max_metric_age")]
     pub max_metric_age_s: u64,
+    /// Name of the routed target (Deployments, Services, TraefikService). Defaults to the Rollout
+    /// name; two Rollouts with the same target are serialized by an ownership fence.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target: Option<String>,
 }
 
 fn default_max_metric_age() -> u64 { 15 }
@@ -125,6 +129,7 @@ mod tests {
             step_interval_s: 30,
             min_requests: 20,
             max_metric_age_s: 15,
+            target: None,
         }
     }
 

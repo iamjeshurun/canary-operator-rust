@@ -8,6 +8,9 @@ use k8s_openapi::api::core::v1::Pod;
 pub struct Counts {
     pub requests: u64,
     pub errors: u64,
+    /// Requests slower than the latency threshold (by the nearest Traefik histogram bucket).
+    #[serde(default)]
+    pub slow: u64,
 }
 
 impl Counts {
@@ -15,16 +18,42 @@ impl Counts {
     /// restarted or re-created the service), so, as Prometheus' increase() does, the current value
     /// is the count since the reset.
     pub fn since(self, base: Counts) -> Counts {
-        if self.requests < base.requests || self.errors < base.errors {
+        if self.requests < base.requests || self.errors < base.errors || self.slow < base.slow {
             self
         } else {
-            Counts { requests: self.requests - base.requests, errors: self.errors - base.errors }
+            Counts { requests: self.requests - base.requests, errors: self.errors - base.errors, slow: self.slow - base.slow }
         }
     }
 }
 
-/// Sum `traefik_service_requests_total` for one Traefik service name, counting 5xx as errors.
-pub fn parse(text: &str, service: &str) -> Counts {
+/// Smallest Traefik histogram bound (seconds) at or above the latency threshold. Traefik's default
+/// buckets are 0.1, 0.3, 1.2 and 5 s, so thresholds between bounds are measured at the next bound.
+pub fn slow_bound(p95_ms: f64, bounds: &[f64]) -> Option<f64> {
+    bounds.iter().copied().filter(|b| *b * 1000.0 >= p95_ms).fold(None, |m, b| Some(m.map_or(b, |x: f64| x.min(b))))
+}
+
+/// Sum `traefik_service_requests_total` for one Traefik service name, counting 5xx as errors, and
+/// count requests slower than the bucket bound chosen for `p95_ms` from the duration histogram.
+pub fn parse(text: &str, service: &str, p95_ms: f64) -> Counts {
+    let mut c = parse_requests(text, service);
+    let mut buckets: std::collections::BTreeMap<String, u64> = Default::default();
+    for line in text.lines().filter(|l| l.starts_with("traefik_service_request_duration_seconds_bucket{")) {
+        let Some((labels, value)) = line.rsplit_once("} ") else { continue };
+        if !labels.contains(&format!("service=\"{service}\"")) {
+            continue;
+        }
+        let Some(le) = labels.split("le=\"").nth(1).and_then(|r| r.split('"').next()) else { continue };
+        *buckets.entry(le.to_string()).or_default() += value.trim().parse::<f64>().unwrap_or(0.0) as u64;
+    }
+    let bounds: Vec<f64> = buckets.keys().filter_map(|k| k.parse().ok()).filter(|b: &f64| b.is_finite()).collect();
+    if let (Some(total), Some(bound)) = (buckets.get("+Inf"), slow_bound(p95_ms, &bounds)) {
+        let within = buckets.iter().find(|(k, _)| k.parse::<f64>().ok() == Some(bound)).map(|(_, v)| *v).unwrap_or(0);
+        c.slow = total.saturating_sub(within);
+    }
+    c
+}
+
+fn parse_requests(text: &str, service: &str) -> Counts {
     let mut c = Counts::default();
     for line in text.lines().filter(|l| l.starts_with("traefik_service_requests_total{")) {
         let Some((labels, value)) = line.rsplit_once("} ") else { continue };
@@ -99,15 +128,34 @@ traefik_service_requests_total{code="404",method="GET",protocol="http",service="
 
     #[test]
     fn counts_only_the_named_service_and_5xx_as_errors() {
-        let c = parse(SAMPLE, &canary_service("default", "ip"));
-        assert_eq!(c, Counts { requests: 55, errors: 12 });
+        let c = parse(SAMPLE, &canary_service("default", "ip"), 300.0);
+        assert_eq!(c, Counts { requests: 55, errors: 12, slow: 0 });
+    }
+
+    #[test]
+    fn slow_requests_from_the_histogram() {
+        let h = r#"traefik_service_request_duration_seconds_bucket{code="201",method="POST",protocol="http",service="s",le="0.1"} 50
+traefik_service_request_duration_seconds_bucket{code="201",method="POST",protocol="http",service="s",le="0.3"} 80
+traefik_service_request_duration_seconds_bucket{code="201",method="POST",protocol="http",service="s",le="1.2"} 95
+traefik_service_request_duration_seconds_bucket{code="201",method="POST",protocol="http",service="s",le="5"} 100
+traefik_service_request_duration_seconds_bucket{code="201",method="POST",protocol="http",service="s",le="+Inf"} 100
+traefik_service_request_duration_seconds_bucket{code="500",method="POST",protocol="http",service="s",le="0.1"} 10
+traefik_service_request_duration_seconds_bucket{code="500",method="POST",protocol="http",service="s",le="0.3"} 10
+traefik_service_request_duration_seconds_bucket{code="500",method="POST",protocol="http",service="s",le="1.2"} 10
+traefik_service_request_duration_seconds_bucket{code="500",method="POST",protocol="http",service="s",le="5"} 10
+traefik_service_request_duration_seconds_bucket{code="500",method="POST",protocol="http",service="s",le="+Inf"} 10
+"#;
+        assert_eq!(parse(h, "s", 300.0).slow, 20);
+        assert_eq!(parse(h, "s", 500.0).slow, 5, "500 ms is measured at the 1.2 s bound");
+        assert_eq!(slow_bound(300.0, &[0.1, 0.3, 1.2, 5.0]), Some(0.3));
+        assert_eq!(slow_bound(9000.0, &[0.1, 5.0]), None);
     }
 
     #[test]
     fn lag_returns_only_samples_at_least_lag_old() {
         use chrono::TimeZone;
         let t = |s| chrono::Utc.with_ymd_and_hms(2026, 12, 10, 0, 0, 0).unwrap() + chrono::Duration::seconds(s);
-        let at = |s, n| Sample { counts: Counts { requests: n, errors: 0 }, observed_at: t(s) };
+        let at = |s, n| Sample { counts: Counts { requests: n, errors: 0, slow: 0 }, observed_at: t(s) };
         let lagged = Lagged { lag_s: 30, samples: Default::default() };
         assert_eq!(lagged.push_and_get(at(0, 1)), None);
         assert_eq!(lagged.push_and_get(at(20, 2)), None);
@@ -119,8 +167,8 @@ traefik_service_requests_total{code="404",method="GET",protocol="http",service="
 
     #[test]
     fn window_and_counter_reset() {
-        let now = Counts { requests: 55, errors: 12 };
-        assert_eq!(now.since(Counts { requests: 50, errors: 10 }), Counts { requests: 5, errors: 2 });
-        assert_eq!(now.since(Counts { requests: 60, errors: 0 }), now, "reset: count since the reset");
+        let now = Counts { requests: 55, errors: 12, slow: 0 };
+        assert_eq!(now.since(Counts { requests: 50, errors: 10, slow: 0 }), Counts { requests: 5, errors: 2, slow: 0 });
+        assert_eq!(now.since(Counts { requests: 60, errors: 0, slow: 0 }), now, "reset: count since the reset");
     }
 }

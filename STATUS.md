@@ -49,3 +49,39 @@ Next: M3, operator restart mid-rollout and delayed/stale metrics.
 Limits: the operator runs as a host process killed with SIGKILL, not as an in-cluster pod (no image or RBAC manifests yet). The lag buffer is shared by all rollouts in one process. Everything above is under replayed load on local k3s with one replica per release. `cargo test`: 15 pass. On the M3 code, `make m1` passes again (950/50). `make m2` passes again: rollback 45.6 s after start and 36.1 s after the first bad response, with 15 requests exposed, 2 of them 5xx. The error count differs from the earlier runs' 4 because the fault is random.
 
 Next: M4, fixed vs evidence policy over N paired runs.
+
+## M4 · fixed vs evidence policy: harness built, smoke run only (N=1), not done
+
+- **Evidence policy:** a 95% Wilson interval on the step's canary 5xx rate. It rolls back only if the whole interval is above the threshold, advances only if the whole interval is below it (after the step interval), and otherwise keeps collecting until `deadlineS`. At the deadline it **pauses**: canary weight 0, phase Paused, decision "pause". The fixed policy is the M2 rule. `cargo test`: 18 pass.
+- **Harness (`make m4 N=…`, scripts/m4.py):**
+  - Stable and the healthy canary carry 1% background 5xx noise; the faulty canary has 20%. The threshold is 8%. Steps 10/50/100, 10 s interval, 120 s deadline.
+  - Traffic is normal (8 req/s) or low (2 req/s) from the same fixed request file. Both policies run back to back on the same Rollout for each (traffic, release, i).
+  - Image switches happen outside measured runs.
+  - Exposure is the Traefik canary counter delta per run.
+
+Smoke run, N=1 (reports/policy-smoke-n1.md); one run per cell, so this is **not** evidence about the policies:
+
+| traffic | canary | fixed | evidence |
+|---|---|---|---|
+| normal | healthy | promoted, 46 s, 141 canary requests | promoted, 91 s, 251 |
+| normal | faulty | rolled back, 27 s, 20 | rolled back, 26 s, 19 |
+| low | healthy | promoted, 132 s, 61 | **paused** at the deadline, 25 |
+| low | faulty | rolled back, 102 s, 20 | **paused** at the deadline, 24 (4 of them 5xx) |
+
+Remaining for M4: the N=20 run (about 160 runs, roughly 4–5 hours), overlapping releases, ownership fencing per target by rollout UID/generation, p95 latency, and seeded fault randomness for true pairing.
+
+## M4 pieces added (unit-tested only; no cluster smoke run yet)
+
+- **p95 latency:** requests slower than `p95Ms` are counted from Traefik's duration histogram, using the nearest bucket at or above the threshold (default buckets 0.1/0.3/1.2/5 s). Fixed policy: roll back if more than 5% are slow. Evidence policy: roll back if the slow-share Wilson lower bound is above 5%, and advance only if its upper bound is below 5%.
+- **Step fence:** a metrics sample taken before the current step began is treated as stale and never acted on.
+- **Ownership fence:** `spec.target` names the routed resources. The TraefikService carries a `canary.flagship.dev/owner: name/uid/generation` annotation. A second Rollout on an active target goes Blocked. It takes over at step 0 once the owner finishes. A finished rollout, or an older generation, never writes again.
+- **Seeded faults:** InsightPulse PR 8 (`FAULT_SEED`). The replay does not send per-index X-Request-IDs yet.
+
+`cargo test`: 22 pass.
+
+**Cluster smoke, `scripts/m4-smoke.sh`: passed (December 10, 2026, about 4 min).** Results are in reports/m4-smoke.json.
+- **Latency:** a canary with FAULT=latency:600 and p95Ms 300 was rolled back. The window was 0/20 5xx and 10/20 slower than 300 ms; the routing probes are not delayed, so not all 20 were slow.
+- **Fencing:** Rollout B, targeting A's routes, went Blocked while A was mid-rollout. When A promoted, B took over at step 0 and the TraefikService owner annotation became `insightpulse-b/<uid>/1`. A's later reconcile logged "fenced out of target" and changed nothing.
+- **Seeded pairing** (one container, 300 requests at 20 req/s, FAULT=errors:0.2, FAULT_SEED=7): two runs with the same request IDs failed on exactly the same requests (80 each). A different ID prefix gave 55. 80/300 is above the nominal 20%. It is deterministic, so it reflects this sample of IDs, not noise.
+
+load/replay.py now sends X-Request-ID `<prefix>-<index>`, and M4 pairs both policies on identical IDs with seeded faults. Traefik's weighted routing is not seeded, so a pair can still differ in which requests reach the canary.

@@ -1,0 +1,151 @@
+{
+  "checks": {
+    "fence_blocks_second_owner": true,
+    "fence_hands_over_after_owner_finishes": true,
+    "finished_owner_fenced_out": true,
+    "latency_rollback": true,
+    "seeded_other_ids_differ": true,
+    "seeded_same_ids_same_failures": true
+  },
+  "fencing": {
+    "a": [
+      {
+        "action": "set_weight",
+        "at": "2026-12-11T00:02:04.519324+00:00",
+        "evidence": {
+          "baselineKnown": true,
+          "canary": "r002",
+          "canaryWeight": 10,
+          "stable": "r001"
+        },
+        "reason": "generation 1: start at first step",
+        "step": 0
+      },
+      {
+        "action": "advance",
+        "at": "2026-12-11T00:02:19.921679+00:00",
+        "evidence": {
+          "elapsedS": 15,
+          "errorRateThreshold": 0.08,
+          "minRequests": 5,
+          "policy": "fixed",
+          "wilson95": [
+            0,
+            0.35433043517406343
+          ],
+          "window": {
+            "errors": 0,
+            "requests": 7,
+            "slow": 0
+          }
+        },
+        "reason": "healthy for 15s; canary weight 50",
+        "step": 1
+      },
+      {
+        "action": "advance",
+        "at": "2026-12-11T00:02:25.061620+00:00",
+        "evidence": {
+          "elapsedS": 5,
+          "errorRateThreshold": 0.08,
+          "minRequests": 5,
+          "policy": "fixed",
+          "wilson95": [
+            0,
+            0.16112515811625733
+          ],
+          "window": {
+            "errors": 0,
+            "requests": 20,
+            "slow": 0
+          }
+        },
+        "reason": "healthy for 5s; canary weight 100",
+        "step": 2
+      },
+      {
+        "action": "promote",
+        "at": "2026-12-11T00:02:30.199303+00:00",
+        "evidence": {
+          "elapsedS": 5,
+          "errorRateThreshold": 0.08,
+          "minRequests": 5,
+          "policy": "fixed",
+          "wilson95": [
+            0,
+            0.08566757022119471
+          ],
+          "window": {
+            "errors": 0,
+            "requests": 41,
+            "slow": 0
+          }
+        },
+        "reason": "healthy at final step for 5s",
+        "step": 2
+      }
+    ],
+    "b": [
+      {
+        "action": "blocked",
+        "at": "2026-12-11T00:02:05.691559+00:00",
+        "evidence": {
+          "owner": "insightpulse/27e9202e-9877-4c8c-8241-6a780bd35145/1"
+        },
+        "reason": "target insightpulse is mid-rollout under insightpulse/27e9202e-9877-4c8c-8241-6a780bd35145/1",
+        "step": 0
+      },
+      {
+        "action": "set_weight",
+        "at": "2026-12-11T00:02:30.750258+00:00",
+        "evidence": {
+          "baselineKnown": true,
+          "canary": "r002",
+          "canaryWeight": 10,
+          "stable": "r001"
+        },
+        "reason": "generation 1: start at first step",
+        "step": 0
+      }
+    ],
+    "owner_annotation": "insightpulse-b/73702f46-9573-45ae-be98-d556666b68f5/1",
+    "weights": {
+      "insightpulse-canary": 10,
+      "insightpulse-stable": 90
+    }
+  },
+  "latency": {
+    "phase": "RolledBack",
+    "rollback": {
+      "action": "rollback",
+      "at": "2026-12-11T00:01:32.742438+00:00",
+      "evidence": {
+        "elapsedS": 20,
+        "errorRateThreshold": 0.08,
+        "minRequests": 20,
+        "policy": "fixed",
+        "wilson95": [
+          0,
+          0.16112515811625733
+        ],
+        "window": {
+          "errors": 0,
+          "requests": 20,
+          "slow": 10
+        }
+      },
+      "reason": "canary 5xx 0/20 (limit 0.08), slower than 300 ms 10/20 (limit 5%)",
+      "step": 0
+    }
+  },
+  "note": "smoke checks on local k3s under replayed load; not the N=20 policy comparison",
+  "passed": true,
+  "seeded": {
+    "failures_per_run": [
+      80,
+      80,
+      55
+    ],
+    "requests": 300
+  }
+}

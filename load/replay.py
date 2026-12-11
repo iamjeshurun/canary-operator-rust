@@ -1,6 +1,7 @@
 """Replay load/requests.jsonl against the ingress at a fixed rate; count responses by X-Model-Release.
 
-Usage: python load/replay.py --url http://127.0.0.1:8088 --requests 1000 --rate 50 --out reports/x.json
+Each request carries X-Request-ID <id-prefix>-<index>, so with FAULT_SEED the same index fails in
+every paired run. Usage: python load/replay.py --url http://127.0.0.1:8088 --requests 1000 --rate 50 --out reports/x.json
 Requests cycle through the fixed file in order; the schedule is deterministic. Responses without the
 header are counted as "unknown"; transport failures as "error".
 """
@@ -8,8 +9,9 @@ import argparse, collections, json, sys, threading, time, urllib.error, urllib.r
 from concurrent.futures import ThreadPoolExecutor
 
 
-def send(url: str, body: bytes):
-    req = urllib.request.Request(url + "/api/v1/analyze", data=body, headers={"Content-Type": "application/json"})
+def send(url: str, body: bytes, request_id: str):
+    req = urllib.request.Request(url + "/api/v1/analyze", data=body,
+                                 headers={"Content-Type": "application/json", "X-Request-ID": request_id})
     sent_at, started = time.time(), time.monotonic()
     try:
         with urllib.request.urlopen(req, timeout=10) as r:
@@ -27,6 +29,7 @@ def main() -> None:
     p.add_argument("--rate", type=float, default=50.0)
     p.add_argument("--file", default="load/requests.jsonl")
     p.add_argument("--out")
+    p.add_argument("--id-prefix", default="replay", help="X-Request-ID is <prefix>-<index>; seeded faults key on it")
     p.add_argument("--timeline", action="store_true", help="include [unix_time, release, status] per request")
     a = p.parse_args()
     bodies = [line.encode() for line in open(a.file) if line.strip()]
@@ -39,7 +42,7 @@ def main() -> None:
             delay = start + i / a.rate - time.monotonic()
             if delay > 0:
                 time.sleep(delay)
-            futures.append(pool.submit(send, a.url, bodies[i % len(bodies)]))
+            futures.append(pool.submit(send, a.url, bodies[i % len(bodies)], f"{a.id_prefix}-{i}"))
         for f in futures:
             results.append(f.result())
     elapsed = time.monotonic() - start
