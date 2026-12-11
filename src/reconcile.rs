@@ -258,7 +258,7 @@ fn decide_status(ro: &Rollout, now: chrono::DateTime<chrono::Utc>, counts: Optio
             let w = window.unwrap();
             s.phase = "RolledBack".into();
             s.canary_weight = 0;
-            decide(&mut s, "rollback", format!("canary 5xx rate {}/{} exceeds {}", w.errors, w.requests, ro.spec.metrics.error_rate));
+            decide(&mut s, "rollback", format!("canary 5xx {}/{} (limit {}), slower than {} ms {}/{} (limit 5%)", w.errors, w.requests, ro.spec.metrics.error_rate, ro.spec.metrics.p95_ms, w.slow, w.requests));
         }
         Verdict::Advance => {
             s.step += 1;

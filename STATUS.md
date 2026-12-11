@@ -77,4 +77,11 @@ Remaining for M4: the N=20 run (about 160 runs, roughly 4–5 hours), overlappin
 - **Ownership fence:** `spec.target` names the routed resources. The TraefikService carries a `canary.flagship.dev/owner: name/uid/generation` annotation. A second Rollout on an active target goes Blocked. It takes over at step 0 once the owner finishes. A finished rollout, or an older generation, never writes again.
 - **Seeded faults:** InsightPulse PR 8 (`FAULT_SEED`). The replay does not send per-index X-Request-IDs yet.
 
-`cargo test`: 22 pass. Not yet done: cluster smoke runs for latency, overlap/fencing and seeded pairing; the replay sending request IDs; and the N=20 run.
+`cargo test`: 22 pass.
+
+**Cluster smoke, `scripts/m4-smoke.sh`: passed (December 10, 2026, about 4 min).** Results are in reports/m4-smoke.json.
+- **Latency:** a canary with FAULT=latency:600 and p95Ms 300 was rolled back. The window was 0/20 5xx and 10/20 slower than 300 ms; the routing probes are not delayed, so not all 20 were slow.
+- **Fencing:** Rollout B, targeting A's routes, went Blocked while A was mid-rollout. When A promoted, B took over at step 0 and the TraefikService owner annotation became `insightpulse-b/<uid>/1`. A's later reconcile logged "fenced out of target" and changed nothing.
+- **Seeded pairing** (one container, 300 requests at 20 req/s, FAULT=errors:0.2, FAULT_SEED=7): two runs with the same request IDs failed on exactly the same requests (80 each). A different ID prefix gave 55. 80/300 is above the nominal 20%. It is deterministic, so it reflects this sample of IDs, not noise.
+
+load/replay.py now sends X-Request-ID `<prefix>-<index>`, and M4 pairs both policies on identical IDs with seeded faults. Traefik's weighted routing is not seeded, so a pair can still differ in which requests reach the canary.

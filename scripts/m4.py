@@ -6,7 +6,8 @@ Traffic: normal 8 req/s, low 2 req/s, same fixed request file and schedule for b
 For each (traffic, release, run i) both policies run back to back on the same Rollout (a spec
 change restarts it at step 0). A run ends at a terminal phase or after CAP seconds.
 Outcome per run: Promoted, RolledBack, Paused or Unfinished; requests served by the canary release.
-Not covered yet: overlapping releases, latency (p95) evaluation, seeded fault randomness.
+Faults are seeded (FAULT_SEED) and keyed on X-Request-ID, which is identical within a pair.
+Not covered here: overlapping releases (exercised separately by scripts/m4-smoke.sh).
 """
 import json, os, subprocess, sys, time, urllib.request
 from collections import defaultdict
@@ -65,13 +66,13 @@ def warm(canary):
     time.sleep(5)
 
 
-def one_run(policy, canary, release_id, rate):
+def one_run(policy, canary, release_id, rate, id_prefix):
     before = canary_counts()
     apply(policy, canary)
     wait_generation()
     out = f"/tmp/m4-load-{os.getpid()}.json"
     load = subprocess.Popen([sys.executable, "load/replay.py", "--requests", str(int(rate * (CAP + 5))),
-                             "--rate", str(rate), "--out", out], stdout=subprocess.DEVNULL)
+                             "--rate", str(rate), "--id-prefix", id_prefix, "--out", out], stdout=subprocess.DEVNULL)
     start, phase = time.monotonic(), "Progressing"
     while time.monotonic() - start < CAP:
         phase = status().get("phase", "Progressing")
@@ -96,7 +97,8 @@ def main():
             warm(image)
             for i in range(N):
                 for policy in ("fixed", "evidence"):
-                    r = one_run(policy, image, image.split(":")[1], rate)
+                    # Same request IDs for both policies in a pair: seeded faults hit the same requests.
+                    r = one_run(policy, image, image.split(":")[1], rate, f"{traffic}-{release}-{i}")
                     r.update(traffic=traffic, release=release, run=i)
                     results.append(r)
                     print(json.dumps(r), flush=True)
@@ -116,7 +118,8 @@ def main():
         lines.append(f"| {traffic} | {release} | {policy} | {c['Promoted']} | {c['RolledBack']} | {c['Paused']} | {c['Unfinished']} | {c['exposed'] / N:.1f} | {c['seconds'] / N:.0f} |")
     lines += ["", "False rollback = healthy canary rolled back. Missed fault = faulty canary promoted.",
               "Canary requests are Traefik counter deltas per run (proxy-side, header-independent).",
-              "Not covered: overlapping releases, p95 latency, seeded fault randomness. Per-run data: m4-runs.json."]
+              "Faults are seeded and keyed on request ID, identical within each pair; Traefik routing is not.",
+              "Not covered: overlapping releases in the comparison (see m4-smoke.json). Per-run data: m4-runs.json."]
     open("reports/policy.md", "w").write("\n".join(lines) + "\n")
     print("\n".join(lines))
 
