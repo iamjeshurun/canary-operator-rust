@@ -85,3 +85,26 @@ Remaining for M4: the N=20 run (about 160 runs, roughly 4–5 hours), overlappin
 - **Seeded pairing** (one container, 300 requests at 20 req/s, FAULT=errors:0.2, FAULT_SEED=7): two runs with the same request IDs failed on exactly the same requests (80 each). A different ID prefix gave 55. 80/300 is above the nominal 20%. It is deterministic, so it reflects this sample of IDs, not noise.
 
 load/replay.py now sends X-Request-ID `<prefix>-<index>`, and M4 pairs both policies on identical IDs with seeded faults. Traefik's weighted routing is not seeded, so a pair can still differ in which requests reach the canary.
+
+## M4 · fixed vs evidence policy: done, N=20 clean rerun (December 11, 2026)
+
+Run: 160 runs, completed 03:36 ET on December 11 (reports/policy.md, m4-runs.json, m4-n20-clean.out). Latency is judged relative to stable. The first contaminated run (absolute latency rule, loaded host) is kept in reports/m4-n20-contaminated.md. A disconnect-killed partial run is kept in m4-n20-clean-interrupted-1.out.
+
+| traffic | canary | policy | promoted | rolled back | paused | mean canary requests | mean 5xx served | mean s |
+|---|---|---|---:|---:|---:|---:|---:|---:|
+| normal | healthy | fixed | 20 | 0 | 0 | 147.4 | – | 48 |
+| normal | healthy | evidence | 18 | 0 | 2 | 249.8 | – | 130 |
+| normal | faulty | fixed | 0 | 20 | 0 | 23.9 | 4.5 | 31 |
+| normal | faulty | evidence | 0 | 19 | 1 | 27.8 | 5.1 | 37 |
+| low | healthy | fixed | 20 | 0 | 0 | 62.6 | – | 134 |
+| low | healthy | evidence | 0 | 0 | 20 | 24.4 | – | 122 |
+| low | faulty | fixed | 0 | 20 | 0 | 21.1 | 4.5 | 103 |
+| low | faulty | evidence | 0 | 16 | 4 | 10.5 | 2.4 | 57 |
+
+What it shows, under replayed load on local k3s, in this configuration (1% background errors, 8% threshold, 20-request minimum):
+- **Neither policy produced a false rollback or a missed fault** in 160 runs.
+- **Fixed** decided every run. **Evidence** paused instead of deciding in 20/20 low-traffic healthy runs, 2/20 normal healthy runs and 5/40 faulty runs. Pausing is safe (canary weight 0), but it never ships at low traffic within the 120 s deadline.
+- **At low traffic the evidence policy caught faults with about half the exposure:** 10.5 canary requests and 2.4 5xx served, against 21.1 and 4.5 for fixed. It can roll back as soon as the interval clears the threshold, while fixed waits for 20 requests.
+- The interview-story premise, that a fixed threshold rolls back healthy releases on low-traffic noise, did **not** appear at these settings. Showing it would need a smaller minimum sample or noise closer to the threshold. That is a configuration question, not a measured claim.
+
+Host load: the 1-minute average at run end had a median of 5.1 and a max of 22.0 (other containers on the Mac). The 31 runs that ended above load 8 show the same outcomes as the rest, so the relative latency rule held under load.
