@@ -11,6 +11,17 @@ pub struct Counts {
     /// Requests slower than the latency threshold (by the nearest Traefik histogram bucket).
     #[serde(default)]
     pub slow: u64,
+    /// The stable release's requests and slow requests over the same window: the latency reference,
+    /// so a host-wide slowdown that hits both releases is not blamed on the canary.
+    #[serde(default)]
+    pub ref_requests: u64,
+    #[serde(default)]
+    pub ref_slow: u64,
+}
+
+impl Counts {
+    pub fn slow_share(&self) -> f64 { if self.requests == 0 { 0.0 } else { self.slow as f64 / self.requests as f64 } }
+    pub fn ref_slow_share(&self) -> f64 { if self.ref_requests == 0 { 0.0 } else { self.ref_slow as f64 / self.ref_requests as f64 } }
 }
 
 impl Counts {
@@ -18,10 +29,13 @@ impl Counts {
     /// restarted or re-created the service), so, as Prometheus' increase() does, the current value
     /// is the count since the reset.
     pub fn since(self, base: Counts) -> Counts {
-        if self.requests < base.requests || self.errors < base.errors || self.slow < base.slow {
+        let reset = self.requests < base.requests || self.errors < base.errors || self.slow < base.slow
+            || self.ref_requests < base.ref_requests || self.ref_slow < base.ref_slow;
+        if reset {
             self
         } else {
-            Counts { requests: self.requests - base.requests, errors: self.errors - base.errors, slow: self.slow - base.slow }
+            Counts { requests: self.requests - base.requests, errors: self.errors - base.errors, slow: self.slow - base.slow,
+                     ref_requests: self.ref_requests - base.ref_requests, ref_slow: self.ref_slow - base.ref_slow }
         }
     }
 }
@@ -105,6 +119,19 @@ pub fn canary_service(namespace: &str, rollout: &str) -> String {
     format!("{namespace}-{rollout}-canary-8000@kubernetescrd")
 }
 
+pub fn stable_service(namespace: &str, rollout: &str) -> String {
+    format!("{namespace}-{rollout}-stable-8000@kubernetescrd")
+}
+
+/// Canary counts with the stable release's request and slow counts attached as the reference.
+pub fn parse_pair(text: &str, namespace: &str, target: &str, p95_ms: f64) -> Counts {
+    let mut c = parse(text, &canary_service(namespace, target), p95_ms);
+    let s = parse(text, &stable_service(namespace, target), p95_ms);
+    c.ref_requests = s.requests;
+    c.ref_slow = s.slow;
+    c
+}
+
 pub async fn scrape(client: &Client) -> anyhow::Result<String> {
     let ns = std::env::var("TRAEFIK_NAMESPACE").unwrap_or_else(|_| "kube-system".into());
     let pods: Api<Pod> = Api::namespaced(client.clone(), &ns);
@@ -129,7 +156,7 @@ traefik_service_requests_total{code="404",method="GET",protocol="http",service="
     #[test]
     fn counts_only_the_named_service_and_5xx_as_errors() {
         let c = parse(SAMPLE, &canary_service("default", "ip"), 300.0);
-        assert_eq!(c, Counts { requests: 55, errors: 12, slow: 0 });
+        assert_eq!(c, Counts { requests: 55, errors: 12, slow: 0, ..Default::default() });
     }
 
     #[test]
@@ -155,7 +182,7 @@ traefik_service_request_duration_seconds_bucket{code="500",method="POST",protoco
     fn lag_returns_only_samples_at_least_lag_old() {
         use chrono::TimeZone;
         let t = |s| chrono::Utc.with_ymd_and_hms(2026, 12, 10, 0, 0, 0).unwrap() + chrono::Duration::seconds(s);
-        let at = |s, n| Sample { counts: Counts { requests: n, errors: 0, slow: 0 }, observed_at: t(s) };
+        let at = |s, n| Sample { counts: Counts { requests: n, errors: 0, slow: 0, ..Default::default() }, observed_at: t(s) };
         let lagged = Lagged { lag_s: 30, samples: Default::default() };
         assert_eq!(lagged.push_and_get(at(0, 1)), None);
         assert_eq!(lagged.push_and_get(at(20, 2)), None);
@@ -167,8 +194,8 @@ traefik_service_request_duration_seconds_bucket{code="500",method="POST",protoco
 
     #[test]
     fn window_and_counter_reset() {
-        let now = Counts { requests: 55, errors: 12, slow: 0 };
-        assert_eq!(now.since(Counts { requests: 50, errors: 10, slow: 0 }), Counts { requests: 5, errors: 2, slow: 0 });
-        assert_eq!(now.since(Counts { requests: 60, errors: 0, slow: 0 }), now, "reset: count since the reset");
+        let now = Counts { requests: 55, errors: 12, slow: 0, ..Default::default() };
+        assert_eq!(now.since(Counts { requests: 50, errors: 10, slow: 0, ..Default::default() }), Counts { requests: 5, errors: 2, slow: 0, ..Default::default() });
+        assert_eq!(now.since(Counts { requests: 60, errors: 0, slow: 0, ..Default::default() }), now, "reset: count since the reset");
     }
 }

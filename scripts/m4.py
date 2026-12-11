@@ -68,6 +68,7 @@ def warm(canary):
 
 def one_run(policy, canary, release_id, rate, id_prefix):
     before = canary_counts()
+    load_start = os.getloadavg()[0]
     apply(policy, canary)
     wait_generation()
     out = f"/tmp/m4-load-{os.getpid()}.json"
@@ -85,9 +86,12 @@ def one_run(policy, canary, release_id, rate, id_prefix):
     st = status()
     after = canary_counts()
     exposed = after if after[0] < before[0] else (after[0] - before[0], after[1] - before[1])
+    final = [d for d in st["decisions"] if d["action"] in ("rollback", "pause", "promote")]
     return {"policy": policy, "phase": phase if phase != "Progressing" else "Unfinished",
             "seconds": round(elapsed, 1), "decisions": [(d["action"], d["step"]) for d in st["decisions"]],
-            "canary_requests": exposed[0], "canary_5xx": exposed[1]}
+            "canary_requests": exposed[0], "canary_5xx": exposed[1],
+            "final_reason": final[-1]["reason"] if final else None,
+            "loadavg_1m": {"start": round(load_start, 2), "end": round(os.getloadavg()[0], 2)}}
 
 
 def main():
@@ -116,7 +120,10 @@ def main():
              "| traffic | canary | policy | promoted | rolled back | paused | unfinished | mean canary requests | mean seconds |", "|---|---|---|---:|---:|---:|---:|---:|---:|"]
     for (traffic, release, policy), c in sorted(table.items()):
         lines.append(f"| {traffic} | {release} | {policy} | {c['Promoted']} | {c['RolledBack']} | {c['Paused']} | {c['Unfinished']} | {c['exposed'] / N:.1f} | {c['seconds'] / N:.0f} |")
-    lines += ["", "False rollback = healthy canary rolled back. Missed fault = faulty canary promoted.",
+    loads = [r["loadavg_1m"]["end"] for r in results]
+    lines += ["", f"Host 1-minute load average at run end: median {sorted(loads)[len(loads) // 2]:.2f}, max {max(loads):.2f}.",
+              "Latency is judged relative to stable over the same window (canary slow share may exceed stable's by 5 points).",
+              "", "False rollback = healthy canary rolled back. Missed fault = faulty canary promoted.",
               "Canary requests are Traefik counter deltas per run (proxy-side, header-independent).",
               "Faults are seeded and keyed on request ID, identical within each pair; Traefik routing is not.",
               "Not covered: overlapping releases in the comparison (see m4-smoke.json). Per-run data: m4-runs.json."]

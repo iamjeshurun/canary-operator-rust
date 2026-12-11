@@ -124,11 +124,26 @@
                   "baseline": {
                     "default": {
                       "errors": 0,
+                      "ref_requests": 0,
+                      "ref_slow": 0,
                       "requests": 0,
                       "slow": 0
                     },
                     "properties": {
                       "errors": {
+                        "format": "uint64",
+                        "minimum": 0.0,
+                        "type": "integer"
+                      },
+                      "ref_requests": {
+                        "default": 0,
+                        "description": "The stable release's requests and slow requests over the same window: the latency reference,\nso a host-wide slowdown that hits both releases is not blamed on the canary.",
+                        "format": "uint64",
+                        "minimum": 0.0,
+                        "type": "integer"
+                      },
+                      "ref_slow": {
+                        "default": 0,
                         "format": "uint64",
                         "minimum": 0.0,
                         "type": "integer"

@@ -165,7 +165,10 @@ pub fn evidence_verdict(ro: &Rollout, step: usize, window: Option<Counts>, elaps
         return if over_deadline { Verdict::Pause } else { Verdict::Hold("no metrics window") };
     };
     let (lo, hi) = wilson(w.errors, w.requests);
+    // Latency is judged relative to stable over the same window: the canary's slow share may exceed
+    // stable's by at most 5 points.
     let (slow_lo, slow_hi) = wilson(w.slow, w.requests);
+    let (slow_lo, slow_hi) = (slow_lo - w.ref_slow_share(), slow_hi - w.ref_slow_share());
     let tau = ro.spec.metrics.error_rate;
     if w.requests > 0 && (lo > tau || slow_lo > 0.05) {
         return Verdict::Rollback;
@@ -184,7 +187,7 @@ pub fn verdict(ro: &Rollout, step: usize, window: Option<Counts>, elapsed_s: i64
     if w.requests < ro.spec.min_requests {
         return Verdict::Hold("insufficient canary requests");
     }
-    if w.errors as f64 / w.requests as f64 > ro.spec.metrics.error_rate || w.slow as f64 / w.requests as f64 > 0.05 {
+    if w.errors as f64 / w.requests as f64 > ro.spec.metrics.error_rate || w.slow_share() - w.ref_slow_share() > 0.05 {
         return Verdict::Rollback; // more than 5% slower than p95Ms means p95 is above it
     }
     if elapsed_s < ro.spec.step_interval_s as i64 {
@@ -258,7 +261,7 @@ fn decide_status(ro: &Rollout, now: chrono::DateTime<chrono::Utc>, counts: Optio
             let w = window.unwrap();
             s.phase = "RolledBack".into();
             s.canary_weight = 0;
-            decide(&mut s, "rollback", format!("canary 5xx {}/{} (limit {}), slower than {} ms {}/{} (limit 5%)", w.errors, w.requests, ro.spec.metrics.error_rate, ro.spec.metrics.p95_ms, w.slow, w.requests));
+            decide(&mut s, "rollback", format!("canary 5xx {}/{} (limit {}), slower than {} ms {}/{} vs stable {}/{} (limit +5 points)", w.errors, w.requests, ro.spec.metrics.error_rate, ro.spec.metrics.p95_ms, w.slow, w.requests, w.ref_slow, w.ref_requests));
         }
         Verdict::Advance => {
             s.step += 1;
@@ -346,7 +349,7 @@ pub async fn reconcile(ro: Arc<Rollout>, ctx: Arc<Ctx>) -> Result<Action, Error>
 
     let now = chrono::Utc::now();
     let sample = match metrics::scrape(&client).await {
-        Ok(text) => ctx.lagged.push_and_get(Sample { counts: metrics::parse(&text, &metrics::canary_service(&ns, &n), ro.spec.metrics.p95_ms), observed_at: now }),
+        Ok(text) => ctx.lagged.push_and_get(Sample { counts: metrics::parse_pair(&text, &ns, &n, ro.spec.metrics.p95_ms), observed_at: now }),
         Err(e) => {
             tracing::warn!(error = %e, "metrics scrape failed");
             None
@@ -401,13 +404,13 @@ mod tests {
         r
     }
     fn t(s: i64) -> chrono::DateTime<Utc> { Utc.with_ymd_and_hms(2026, 12, 10, 0, 0, 0).unwrap() + D::seconds(s) }
-    fn c(requests: u64, errors: u64) -> Option<Counts> { Some(Counts { requests, errors, slow: 0 }) }
+    fn c(requests: u64, errors: u64) -> Option<Counts> { Some(Counts { requests, errors, slow: 0, ..Default::default() }) }
 
     #[test]
     fn new_rollout_starts_at_first_step_with_baseline() {
         let s = next_status(&ro(1, None), t(0), c(7, 1));
         assert_eq!((s.step, s.canary_weight, s.phase.as_str()), (0, 5, "Progressing"));
-        assert_eq!(s.baseline, Counts { requests: 7, errors: 1, slow: 0 });
+        assert_eq!(s.baseline, Counts { requests: 7, errors: 1, slow: 0, ..Default::default() });
         assert_eq!(s.decisions.len(), 1);
     }
 
@@ -437,7 +440,7 @@ mod tests {
         assert_eq!(s.step, 0, "interval not elapsed");
         s = next_status(&ro(1, Some(s)), t(31), c(40, 1));
         assert_eq!((s.step, s.canary_weight), (1, 25));
-        assert_eq!(s.baseline, Counts { requests: 40, errors: 1, slow: 0 });
+        assert_eq!(s.baseline, Counts { requests: 40, errors: 1, slow: 0, ..Default::default() });
         for (i, now) in [(2, 62), (3, 93)] {
             s = next_status(&ro(1, Some(s)), t(now), c(40 + 30 * (i as u64 - 1), 1));
             assert_eq!(s.step, i);
@@ -465,13 +468,25 @@ mod tests {
     #[test]
     fn latency_rollback_in_both_policies() {
         let s0 = next_status(&ro(1, None), t(0), c(0, 0));
-        let slow = Some(Counts { requests: 40, errors: 0, slow: 10 });
+        let slow = Some(Counts { requests: 40, errors: 0, slow: 10, ..Default::default() });
         assert_eq!(next_status(&ro(1, Some(s0)), t(20), slow).phase, "RolledBack");
         let e0 = next_status(&evidence(ro(1, None)), t(0), c(0, 0));
         assert_eq!(next_status(&evidence(ro(1, Some(e0.clone()))), t(20), slow).phase, "RolledBack");
-        let few_slow = Some(Counts { requests: 80, errors: 0, slow: 3 });
+        let few_slow = Some(Counts { requests: 80, errors: 0, slow: 3, ..Default::default() });
         let held = next_status(&evidence(ro(1, Some(e0))), t(40), few_slow);
         assert_eq!(held.step, 0, "3/80 slow: interval straddles 5%, so no advance");
+    }
+
+    #[test]
+    fn host_wide_slowdown_is_not_blamed_on_the_canary() {
+        let both_slow = Some(Counts { requests: 40, errors: 0, slow: 10, ref_requests: 400, ref_slow: 120 });
+        let s0 = next_status(&ro(1, None), t(0), c(0, 0));
+        assert_eq!(next_status(&ro(1, Some(s0.clone())), t(20), both_slow).phase, "Progressing", "fixed: 25% vs stable 30%");
+        let e0 = next_status(&evidence(ro(1, None)), t(0), c(0, 0));
+        assert_eq!(next_status(&evidence(ro(1, Some(e0.clone()))), t(20), both_slow).phase, "Progressing", "evidence");
+        let canary_only = Some(Counts { requests: 40, errors: 0, slow: 20, ref_requests: 400, ref_slow: 8 });
+        assert_eq!(next_status(&ro(1, Some(s0)), t(20), canary_only).phase, "RolledBack");
+        assert_eq!(next_status(&evidence(ro(1, Some(e0))), t(20), canary_only).phase, "RolledBack");
     }
 
     #[test]
@@ -479,7 +494,7 @@ mod tests {
         let mut s0 = next_status(&ro(1, None), t(0), c(0, 0));
         s0 = next_status(&ro(1, Some(s0)), t(31), c(40, 0));
         assert_eq!(s0.step, 1);
-        let old = Sample { counts: Counts { requests: 100, errors: 100, slow: 0 }, observed_at: t(30) };
+        let old = Sample { counts: Counts { requests: 100, errors: 100, slow: 0, ..Default::default() }, observed_at: t(30) };
         let (s, hold) = next_status_at(&ro(1, Some(s0.clone())), t(35), Some(old));
         assert_eq!(s, s0);
         assert_eq!(hold.as_deref(), Some("stale metrics: sample predates the current step"));
@@ -519,7 +534,7 @@ mod tests {
     #[test]
     fn stale_metrics_never_trigger_an_action() {
         let s0 = next_status(&ro(1, None), t(0), c(0, 0));
-        let old = Sample { counts: Counts { requests: 100, errors: 100, slow: 0 }, observed_at: t(40) };
+        let old = Sample { counts: Counts { requests: 100, errors: 100, slow: 0, ..Default::default() }, observed_at: t(40) };
         let (s, hold) = next_status_at(&ro(1, Some(s0.clone())), t(60), Some(old));
         assert_eq!(s, s0);
         assert_eq!(hold.as_deref(), Some("stale metrics: 20s old"));
