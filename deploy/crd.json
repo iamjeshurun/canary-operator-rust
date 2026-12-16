@@ -44,6 +44,13 @@
                     "minimum": 0.0,
                     "type": "integer"
                   },
+                  "env": {
+                    "additionalProperties": {
+                      "type": "string"
+                    },
+                    "description": "Extra environment variables injected into both stable and canary containers.",
+                    "type": "object"
+                  },
                   "maxMetricAgeS": {
                     "default": 15,
                     "description": "Metrics older than this are stale: the operator holds instead of acting on them.",
@@ -81,6 +88,25 @@
                       "fixed",
                       "evidence"
                     ],
+                    "type": "string"
+                  },
+                  "port": {
+                    "default": 8000,
+                    "description": "Container and Service port exposed by both releases. Defaults to 8000.",
+                    "format": "uint16",
+                    "maximum": 65535.0,
+                    "minimum": 0.0,
+                    "type": "integer"
+                  },
+                  "readinessPath": {
+                    "default": "/ready",
+                    "description": "HTTP readiness probe path. Defaults to \"/ready\".",
+                    "type": "string"
+                  },
+                  "releaseEnv": {
+                    "default": "INSIGHTPULSE_RELEASE_ID",
+                    "description": "Environment variable name injected with the image tag release ID. Defaults to\n\"INSIGHTPULSE_RELEASE_ID\"; set to null to omit release injection.",
+                    "nullable": true,
                     "type": "string"
                   },
                   "stableImage": {

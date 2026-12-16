@@ -1,11 +1,13 @@
-//! M1 reconcile: own the stable and canary Deployments/Services and the Traefik weights, and move
-//! the canary to the current step's weight. Advancing and rollback on metrics come in M2.
+//! Reconciler for `Rollout`: owns the stable and canary Deployments/Services and Traefik
+//! routing with optimistic-concurrency ownership fencing, fixed/evidence rollout policies,
+//! relative p95 latency checking, and restart-safe CRD status persistence.
 use crate::crd::{release_of, Decision, Policy, Rollout, RolloutStatus};
 use crate::metrics::{self, Counts, Sample};
-use kube::api::{Api, ApiResource, DynamicObject, GroupVersionKind, Patch, PatchParams};
+use kube::api::{Api, ApiResource, DynamicObject, GroupVersionKind, Patch, PatchParams, PostParams};
 use kube::runtime::controller::Action;
 use kube::{Client, Resource, ResourceExt};
 use serde_json::{json, Value};
+use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -52,6 +54,64 @@ pub fn access(me: &Rollout, my_phase: &str, owner: Option<(&str, bool)>) -> Acce
     }
 }
 
+#[derive(Debug, PartialEq)]
+pub enum TraefikWriteOp {
+    Create(DynamicObject),
+    Replace(DynamicObject),
+}
+
+#[derive(Debug, PartialEq)]
+pub enum ConflictOutcome {
+    Blocked(String),
+    FencedOut(String),
+    ContendedRetry,
+}
+
+/// Build an atomic create (when absent) or optimistic-concurrency replace (carrying `resourceVersion`)
+/// so concurrent reconcilers cannot silently overwrite each other via blind server-side apply.
+pub fn plan_traefik_write(existing: Option<&DynamicObject>, namespace: &str, mut body: Value) -> Result<TraefikWriteOp, Error> {
+    if let Some(meta) = body.get_mut("metadata").and_then(Value::as_object_mut) {
+        meta.insert("namespace".into(), Value::String(namespace.to_string()));
+        if let Some(cur) = existing {
+            let rv = cur.metadata.resource_version.as_deref()
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| Error::Invalid("existing TraefikService is missing metadata.resourceVersion".into()))?;
+            meta.insert("resourceVersion".into(), Value::String(rv.to_string()));
+            let obj: DynamicObject = serde_json::from_value(body).map_err(|e| Error::Invalid(e.to_string()))?;
+            return Ok(TraefikWriteOp::Replace(obj));
+        }
+    }
+    let obj: DynamicObject = serde_json::from_value(body).map_err(|e| Error::Invalid(e.to_string()))?;
+    Ok(TraefikWriteOp::Create(obj))
+}
+
+/// Classify what a losing reconciler should do after receiving 409 Conflict on TraefikService.
+pub fn classify_conflict(me: &Rollout, my_phase: &str, latest_owner: Option<(&str, bool)>) -> ConflictOutcome {
+    match access(me, my_phase, latest_owner) {
+        Access::Blocked(by) => ConflictOutcome::Blocked(by),
+        Access::FencedOut(by) => ConflictOutcome::FencedOut(by),
+        Access::Own => ConflictOutcome::ContendedRetry,
+    }
+}
+
+/// Apply the Blocked status transition once when losing ownership contention.
+pub fn blocked_status(ro: &Rollout, by: &str, at: String) -> Option<RolloutStatus> {
+    let mut st = ro.status.clone().unwrap_or_default();
+    if st.phase == "Blocked" {
+        return None;
+    }
+    st.phase = "Blocked".into();
+    st.observed_generation = ro.metadata.generation.unwrap_or(0);
+    st.decisions.push(Decision {
+        at,
+        step: 0,
+        action: "blocked".into(),
+        reason: format!("target {} is mid-rollout under {by}", target(ro)),
+        evidence: json!({"owner": by}),
+    });
+    Some(st)
+}
+
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
     #[error("kube: {0}")]
@@ -77,9 +137,37 @@ fn owner(ro: &Rollout) -> Value {
     }])
 }
 
+fn is_insightpulse_image(image: &str) -> bool {
+    let no_digest = image.split_once('@').map(|(r, _)| r).unwrap_or(image);
+    let segment = no_digest.rsplit('/').next().unwrap_or(no_digest);
+    let name = segment.split_once(':').map(|(n, _)| n).unwrap_or(segment);
+    name.eq_ignore_ascii_case("insightpulse")
+}
+
+fn container_env(ro: &Rollout, image: &str) -> Vec<Value> {
+    let mut vars: Vec<Value> = Vec::new();
+    let mut extra: BTreeMap<&str, &str> = ro.spec.env.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
+
+    if let Some(release_var) = ro.spec.release_env.as_deref() {
+        let value = extra.remove(release_var).map(str::to_string).unwrap_or_else(|| release_of(image));
+        vars.push(json!({"name": release_var, "value": value}));
+    }
+    if is_insightpulse_image(image) {
+        let rate_limit = extra.remove("INSIGHTPULSE_RATE_LIMIT_PER_MINUTE").unwrap_or("0");
+        let db = extra.remove("INSIGHTPULSE_DB").unwrap_or("/tmp/insightpulse.db");
+        vars.push(json!({"name": "INSIGHTPULSE_RATE_LIMIT_PER_MINUTE", "value": rate_limit}));
+        vars.push(json!({"name": "INSIGHTPULSE_DB", "value": db}));
+    }
+    for (k, v) in extra {
+        vars.push(json!({"name": k, "value": v}));
+    }
+    vars
+}
+
 pub fn deployment(ro: &Rollout, track: &str, image: &str) -> Value {
     let name = format!("{}-{}", target(ro), track);
     let labels = json!({"app": target(ro), "track": track});
+    let port = ro.spec.port;
     json!({
         "apiVersion": "apps/v1", "kind": "Deployment",
         "metadata": {"name": name, "labels": labels, "ownerReferences": owner(ro)},
@@ -90,13 +178,9 @@ pub fn deployment(ro: &Rollout, track: &str, image: &str) -> Value {
                 "metadata": {"labels": labels},
                 "spec": {"containers": [{
                     "name": "api", "image": image, "imagePullPolicy": "IfNotPresent",
-                    "ports": [{"containerPort": 8000}],
-                    "env": [
-                        {"name": "INSIGHTPULSE_RELEASE_ID", "value": release_of(image)},
-                        {"name": "INSIGHTPULSE_RATE_LIMIT_PER_MINUTE", "value": "0"},
-                        {"name": "INSIGHTPULSE_DB", "value": "/tmp/insightpulse.db"}
-                    ],
-                    "readinessProbe": {"httpGet": {"path": "/ready", "port": 8000}, "periodSeconds": 2, "timeoutSeconds": 5, "failureThreshold": 5}
+                    "ports": [{"containerPort": port}],
+                    "env": container_env(ro, image),
+                    "readinessProbe": {"httpGet": {"path": ro.spec.readiness_path, "port": port}, "periodSeconds": 2, "timeoutSeconds": 5, "failureThreshold": 5}
                 }]}
             }
         }
@@ -104,21 +188,23 @@ pub fn deployment(ro: &Rollout, track: &str, image: &str) -> Value {
 }
 
 pub fn service(ro: &Rollout, track: &str) -> Value {
+    let port = ro.spec.port;
     json!({
         "apiVersion": "v1", "kind": "Service",
         "metadata": {"name": format!("{}-{}", target(ro), track), "ownerReferences": owner(ro)},
-        "spec": {"selector": {"app": target(ro), "track": track}, "ports": [{"port": 8000, "targetPort": 8000}]}
+        "spec": {"selector": {"app": target(ro), "track": track}, "ports": [{"port": port, "targetPort": port}]}
     })
 }
 
 pub fn weighted(ro: &Rollout, canary_weight: u8) -> Value {
     let n = target(ro);
+    let port = ro.spec.port;
     json!({
         "apiVersion": "traefik.io/v1alpha1", "kind": "TraefikService",
         "metadata": {"name": n, "ownerReferences": owner(ro), "annotations": {OWNER_ANNOTATION: owner_token(ro)}},
         "spec": {"weighted": {"services": [
-            {"name": format!("{n}-stable"), "port": 8000, "weight": 100 - canary_weight as i64},
-            {"name": format!("{n}-canary"), "port": 8000, "weight": canary_weight as i64}
+            {"name": format!("{n}-stable"), "port": port, "weight": 100 - canary_weight as i64},
+            {"name": format!("{n}-canary"), "port": port, "weight": canary_weight as i64}
         ]}}
     })
 }
@@ -203,7 +289,19 @@ pub fn next_status(ro: &Rollout, now: chrono::DateTime<chrono::Utc>, counts: Opt
 }
 
 /// Next status and, when holding, why. A sample older than `maxMetricAgeS` is never acted on.
+#[cfg_attr(not(test), allow(dead_code))]
 pub fn next_status_at(ro: &Rollout, now: chrono::DateTime<chrono::Utc>, sample: Option<Sample>) -> (RolloutStatus, Option<String>) {
+    next_status_with_bound(ro, now, sample, None)
+}
+
+/// Next status with optional resolved Traefik histogram bound (ms) recorded in decision evidence
+/// whenever the bucket bound snaps upward past `metrics.p95Ms`.
+pub fn next_status_with_bound(
+    ro: &Rollout,
+    now: chrono::DateTime<chrono::Utc>,
+    sample: Option<Sample>,
+    bound_ms: Option<f64>,
+) -> (RolloutStatus, Option<String>) {
     let age = sample.map(|s| (now - s.observed_at).num_seconds());
     let step_start = ro.status.as_ref()
         .filter(|st| st.observed_generation == ro.metadata.generation.unwrap_or(0))
@@ -211,7 +309,8 @@ pub fn next_status_at(ro: &Rollout, now: chrono::DateTime<chrono::Utc>, sample: 
     let predates_step = matches!((sample, step_start), (Some(s), Some(t)) if s.observed_at < t);
     let stale = predates_step || age.is_some_and(|a| a > ro.spec.max_metric_age_s as i64);
     let counts = if stale { None } else { sample.map(|s| s.counts) };
-    let (status, hold) = decide_status(ro, now, counts);
+    let active_bound = if stale { None } else { bound_ms };
+    let (status, hold) = decide_status(ro, now, counts, active_bound);
     let hold = match (stale && hold.is_some(), predates_step) {
         (true, true) => Some("stale metrics: sample predates the current step".to_string()),
         (true, false) => Some(format!("stale metrics: {}s old", age.unwrap())),
@@ -220,7 +319,12 @@ pub fn next_status_at(ro: &Rollout, now: chrono::DateTime<chrono::Utc>, sample: 
     (status, hold)
 }
 
-fn decide_status(ro: &Rollout, now: chrono::DateTime<chrono::Utc>, counts: Option<Counts>) -> (RolloutStatus, Option<String>) {
+fn decide_status(
+    ro: &Rollout,
+    now: chrono::DateTime<chrono::Utc>,
+    counts: Option<Counts>,
+    bound_ms: Option<f64>,
+) -> (RolloutStatus, Option<String>) {
     let generation = ro.metadata.generation.unwrap_or(0);
     let at = now.to_rfc3339();
     let prev = ro.status.clone().unwrap_or_default();
@@ -248,8 +352,14 @@ fn decide_status(ro: &Rollout, now: chrono::DateTime<chrono::Utc>, counts: Optio
         Policy::Evidence => evidence_verdict(ro, prev.step, window, elapsed),
     };
     let interval = window.map(|w| wilson(w.errors, w.requests));
-    let evidence = json!({"window": window, "elapsedS": elapsed, "errorRateThreshold": ro.spec.metrics.error_rate,
-                          "minRequests": ro.spec.min_requests, "policy": ro.spec.policy, "wilson95": interval});
+    let mut evidence = json!({"window": window, "elapsedS": elapsed, "errorRateThreshold": ro.spec.metrics.error_rate,
+                              "minRequests": ro.spec.min_requests, "policy": ro.spec.policy, "wilson95": interval});
+    if let Some(b) = bound_ms.filter(|b| *b > ro.spec.metrics.p95_ms) {
+        if let Some(obj) = evidence.as_object_mut() {
+            obj.insert("configuredP95Ms".into(), json!(ro.spec.metrics.p95_ms));
+            obj.insert("effectiveP95BoundMs".into(), json!(b));
+        }
+    }
     let mut s = prev.clone();
     let decide = |s: &mut RolloutStatus, action: &str, reason: String| {
         s.decisions.push(Decision { at: at.clone(), step: s.step, action: action.into(), reason, evidence: evidence.clone() });
@@ -261,7 +371,11 @@ fn decide_status(ro: &Rollout, now: chrono::DateTime<chrono::Utc>, counts: Optio
             let w = window.unwrap();
             s.phase = "RolledBack".into();
             s.canary_weight = 0;
-            decide(&mut s, "rollback", format!("canary 5xx {}/{} (limit {}), slower than {} ms {}/{} vs stable {}/{} (limit +5 points)", w.errors, w.requests, ro.spec.metrics.error_rate, ro.spec.metrics.p95_ms, w.slow, w.requests, w.ref_slow, w.ref_requests));
+            let bound_note = bound_ms
+                .filter(|b| *b > ro.spec.metrics.p95_ms)
+                .map(|b| format!(" (measured at {b} ms bucket)"))
+                .unwrap_or_default();
+            decide(&mut s, "rollback", format!("canary 5xx {}/{} (limit {}), slower than {} ms{} {}/{} vs stable {}/{} (limit +5 points)", w.errors, w.requests, ro.spec.metrics.error_rate, ro.spec.metrics.p95_ms, bound_note, w.slow, w.requests, w.ref_slow, w.ref_requests));
         }
         Verdict::Advance => {
             s.step += 1;
@@ -290,6 +404,29 @@ async fn apply(api: &Api<DynamicObject>, name: &str, body: Value) -> Result<(), 
     Ok(())
 }
 
+async fn resolve_owner(rollouts: &Api<Rollout>, existing: Option<&DynamicObject>) -> Result<Option<(String, bool)>, Error> {
+    let Some(token) = existing.and_then(|o| o.metadata.annotations.as_ref().and_then(|a| a.get(OWNER_ANNOTATION).cloned())) else {
+        return Ok(None);
+    };
+    let mut it = token.splitn(3, '/');
+    let (oname, ouid) = (it.next().unwrap_or(""), it.next().unwrap_or(""));
+    let active = rollouts.get_opt(oname).await?.is_some_and(|o| {
+        o.uid().as_deref() == Some(ouid) && o.status.as_ref().is_none_or(|st| st.phase == "Progressing")
+    });
+    Ok(Some((token, active)))
+}
+
+async fn mark_blocked(rollouts: &Api<Rollout>, ro: &Rollout, by: &str) -> Result<(), Error> {
+    if let Some(st) = blocked_status(ro, by, chrono::Utc::now().to_rfc3339()) {
+        rollouts.patch_status(
+            &ro.name_any(),
+            &PatchParams::apply(MANAGER).force(),
+            &Patch::Apply(json!({"apiVersion": Rollout::api_version(&()), "kind": Rollout::kind(&()), "status": st})),
+        ).await?;
+    }
+    Ok(())
+}
+
 pub async fn reconcile(ro: Arc<Rollout>, ctx: Arc<Ctx>) -> Result<Action, Error> {
     ro.spec.validate().map_err(Error::Invalid)?;
     let ns = ro.namespace().unwrap_or_else(|| "default".into());
@@ -304,40 +441,26 @@ pub async fn reconcile(ro: Arc<Rollout>, ctx: Arc<Ctx>) -> Result<Action, Error>
     let n = target(&ro);
     let rollouts: Api<Rollout> = Api::namespaced(client.clone(), &ns);
 
-    // Ownership fence on the target.
-    let token = ts.get_opt(&n).await?.and_then(|o| o.metadata.annotations.and_then(|a| a.get(OWNER_ANNOTATION).cloned()));
-    let owner = match &token {
-        Some(t) => {
-            let mut it = t.splitn(3, '/');
-            let (oname, ouid) = (it.next().unwrap_or(""), it.next().unwrap_or(""));
-            let active = rollouts.get_opt(oname).await?.is_some_and(|o| {
-                o.uid().as_deref() == Some(ouid) && o.status.as_ref().is_none_or(|st| st.phase == "Progressing")
-            });
-            Some((t.as_str(), active))
-        }
-        None => None,
-    };
+    // Ownership fence on the target: read existing TraefikService (and its resourceVersion).
+    let existing_ts = ts.get_opt(&n).await?;
+    let owner = resolve_owner(&rollouts, existing_ts.as_ref()).await?;
+    let owner_ref = owner.as_ref().map(|(t, a)| (t.as_str(), *a));
     let my_phase = ro.status.as_ref().map(|s| s.phase.clone()).unwrap_or_default();
-    match access(&ro, &my_phase, owner) {
+    match access(&ro, &my_phase, owner_ref) {
         Access::FencedOut(by) => {
             tracing::info!(rollout = %name, %by, "fenced out of target; not writing");
             return Ok(Action::requeue(Duration::from_secs(60)));
         }
         Access::Blocked(by) => {
-            let mut st = ro.status.clone().unwrap_or_default();
-            if st.phase != "Blocked" {
-                st.phase = "Blocked".into();
-                st.observed_generation = ro.metadata.generation.unwrap_or(0);
-                st.decisions.push(Decision { at: chrono::Utc::now().to_rfc3339(), step: 0, action: "blocked".into(),
-                    reason: format!("target {n} is mid-rollout under {by}"), evidence: json!({"owner": by}) });
-                rollouts.patch_status(&name, &PatchParams::apply(MANAGER).force(),
-                    &Patch::Apply(json!({"apiVersion": Rollout::api_version(&()), "kind": Rollout::kind(&()), "status": st}))).await?;
-            }
+            mark_blocked(&rollouts, &ro, &by).await?;
             return Ok(Action::requeue(Duration::from_secs(5)));
         }
         Access::Own => {}
     }
+
     // Leaving Blocked: start this generation from the first step, keeping the blocked record.
+    // Preserve `orig_ro` so a 409 conflict while racing to reclaim stays idempotently Blocked.
+    let orig_ro = Arc::clone(&ro);
     let ro: Arc<Rollout> = if my_phase == "Blocked" {
         let mut fresh = (*ro).clone();
         fresh.status = None;
@@ -348,25 +471,63 @@ pub async fn reconcile(ro: Arc<Rollout>, ctx: Arc<Ctx>) -> Result<Action, Error>
     let earlier = if my_phase == "Blocked" { ro_status_decisions(&rollouts, &name).await? } else { vec![] };
 
     let now = chrono::Utc::now();
-    let sample = match metrics::scrape(&client).await {
-        Ok(text) => ctx.lagged.push_and_get(Sample { counts: metrics::parse_pair(&text, &ns, &n, ro.spec.metrics.p95_ms), observed_at: now }),
+    let (sample, bound_ms) = match metrics::scrape(&client).await {
+        Ok(text) => {
+            let (counts, parsed_bound) = metrics::parse_pair_for_port(&text, &ns, &n, ro.spec.port, ro.spec.metrics.p95_ms);
+            match ctx.lagged.push_and_get_with_bound(Sample { counts, observed_at: now }, parsed_bound) {
+                Some((s, b)) => (Some(s), b),
+                None => (None, None),
+            }
+        }
         Err(e) => {
             tracing::warn!(error = %e, "metrics scrape failed");
-            None
+            (None, None)
         }
     };
-    let (mut status, hold) = next_status_at(&ro, now, sample);
+    let (mut status, hold) = next_status_with_bound(&ro, now, sample, bound_ms);
     if !earlier.is_empty() {
         status.decisions.splice(0..0, earlier);
     }
     if let Some(reason) = hold {
         tracing::info!(rollout = %name, step = status.step, %reason, "hold");
     }
+
+    // Claim or update TraefikService FIRST using optimistic concurrency (create or replace with resourceVersion)
+    // so a losing concurrent Rollout cannot overwrite Deployments, Services, or ownership.
+    let ts_res = match plan_traefik_write(existing_ts.as_ref(), &ns, weighted(&ro, status.canary_weight))? {
+        TraefikWriteOp::Create(obj) => ts.create(&PostParams::default(), &obj).await,
+        TraefikWriteOp::Replace(obj) => ts.replace(&n, &PostParams::default(), &obj).await,
+    };
+    if let Err(err) = ts_res {
+        if let kube::Error::Api(ref ae) = err {
+            if ae.code == 409 {
+                let latest_ts = ts.get_opt(&n).await?;
+                let latest_owner = resolve_owner(&rollouts, latest_ts.as_ref()).await?;
+                let latest_ref = latest_owner.as_ref().map(|(t, a)| (t.as_str(), *a));
+                match classify_conflict(&orig_ro, &my_phase, latest_ref) {
+                    ConflictOutcome::Blocked(by) => {
+                        tracing::info!(rollout = %name, %by, "lost ownership fence on 409 conflict; transitioning to Blocked");
+                        mark_blocked(&rollouts, &orig_ro, &by).await?;
+                        return Ok(Action::requeue(Duration::from_secs(5)));
+                    }
+                    ConflictOutcome::FencedOut(by) => {
+                        tracing::info!(rollout = %name, %by, "fenced out on 409 conflict");
+                        return Ok(Action::requeue(Duration::from_secs(60)));
+                    }
+                    ConflictOutcome::ContendedRetry => {
+                        tracing::info!(rollout = %name, "resourceVersion conflict on TraefikService; retrying");
+                        return Ok(Action::requeue(Duration::from_secs(1)));
+                    }
+                }
+            }
+        }
+        return Err(Error::Kube(err));
+    }
+
     for (track, image) in [("stable", &ro.spec.stable_image), ("canary", &ro.spec.canary_image)] {
         apply(&deps, &format!("{n}-{track}"), deployment(&ro, track, image)).await?;
         apply(&svcs, &format!("{n}-{track}"), service(&ro, track)).await?;
     }
-    apply(&ts, &n, weighted(&ro, status.canary_weight)).await?;
     apply(&ir, &n, ingress(&ro)).await?;
 
     if ro.status.as_ref() != Some(&status) {
@@ -398,6 +559,7 @@ mod tests {
             stable_image: "insightpulse:r001".into(), canary_image: "insightpulse:r002".into(),
             steps: vec![5, 25, 50, 100], metrics: MetricThresholds { error_rate: 0.05, p95_ms: 500.0 },
             policy: Policy::Fixed, deadline_s: 600, step_interval_s: 30, min_requests: 20, max_metric_age_s: 15, target: None,
+            port: 8000, readiness_path: "/ready".into(), release_env: Some("INSIGHTPULSE_RELEASE_ID".into()), env: BTreeMap::new(),
         });
         r.metadata.generation = Some(generation);
         r.status = status;
@@ -466,6 +628,59 @@ mod tests {
     }
 
     #[test]
+    fn optimistic_fence_plans_create_or_cas_replace_and_handles_conflict_to_blocked() {
+        let me = with_uid(ro(1, None), "u-b");
+        let body = weighted(&me, 5);
+
+        // Absent resource -> Create
+        let op_create = plan_traefik_write(None, "default", body.clone()).unwrap();
+        assert!(matches!(op_create, TraefikWriteOp::Create(_)));
+
+        // Existing resource with resourceVersion -> Replace preserving rv
+        let mut existing: DynamicObject = serde_json::from_value(body.clone()).unwrap();
+        existing.metadata.resource_version = Some("42".into());
+        let op_replace = plan_traefik_write(Some(&existing), "default", body.clone()).unwrap();
+        match op_replace {
+            TraefikWriteOp::Replace(obj) => {
+                assert_eq!(obj.metadata.resource_version.as_deref(), Some("42"));
+                assert_eq!(obj.metadata.namespace.as_deref(), Some("default"));
+            }
+            TraefikWriteOp::Create(_) => panic!("expected Replace"),
+        }
+
+        // Existing resource missing resourceVersion -> refused
+        let mut missing_rv: DynamicObject = serde_json::from_value(body).unwrap();
+        missing_rv.metadata.resource_version = None;
+        assert!(plan_traefik_write(Some(&missing_rv), "default", weighted(&me, 5)).is_err());
+
+        // 409 Conflict transitions loser to Blocked (when winner is active), FencedOut (when stale/newer), or ContendedRetry
+        assert_eq!(classify_conflict(&me, "", Some(("winner/u-a/1", true))), ConflictOutcome::Blocked("winner/u-a/1".into()));
+        assert_eq!(classify_conflict(&me, "Promoted", Some(("winner/u-a/1", false))), ConflictOutcome::FencedOut("winner/u-a/1".into()));
+        assert_eq!(classify_conflict(&me, "", Some(("ip/u-b/2", true))), ConflictOutcome::FencedOut("ip/u-b/2".into()));
+        assert_eq!(classify_conflict(&me, "", None), ConflictOutcome::ContendedRetry);
+
+        // blocked_status sets Blocked phase and decision once, then is idempotent
+        let st = blocked_status(&me, "winner/u-a/1", "2026-12-16T00:00:00Z".into()).unwrap();
+        assert_eq!(st.phase, "Blocked");
+        assert_eq!(st.decisions.last().unwrap().action, "blocked");
+        assert_eq!(st.decisions.last().unwrap().evidence["owner"], "winner/u-a/1");
+        let already_blocked = ro(1, Some(st));
+        assert_eq!(blocked_status(&already_blocked, "winner/u-a/1", "2026-12-16T00:00:05Z".into()), None);
+    }
+
+    #[test]
+    fn records_effective_p95_bound_when_threshold_snaps_upward() {
+        let s0 = next_status(&ro(1, None), t(0), c(0, 0));
+        let slow = Sample { counts: Counts { requests: 40, errors: 0, slow: 10, ..Default::default() }, observed_at: t(20) };
+        let (rb, _) = next_status_with_bound(&ro(1, Some(s0)), t(20), Some(slow), Some(1200.0));
+        assert_eq!(rb.phase, "RolledBack");
+        let ev = &rb.decisions.last().unwrap().evidence;
+        assert_eq!(ev["configuredP95Ms"], 500.0);
+        assert_eq!(ev["effectiveP95BoundMs"], 1200.0);
+        assert!(rb.decisions.last().unwrap().reason.contains("1200 ms bucket"));
+    }
+
+    #[test]
     fn latency_rollback_in_both_policies() {
         let s0 = next_status(&ro(1, None), t(0), c(0, 0));
         let slow = Some(Counts { requests: 40, errors: 0, slow: 10, ..Default::default() });
@@ -511,13 +726,11 @@ mod tests {
 
     #[test]
     fn evidence_policy_waits_where_fixed_rolls_back() {
-        // 2 errors in 20 requests: 10% point estimate, but the interval includes the 5% threshold.
         let fixed0 = next_status(&ro(1, None), t(0), c(0, 0));
         assert_eq!(next_status(&ro(1, Some(fixed0)), t(40), c(20, 2)).phase, "RolledBack");
         let ev0 = next_status(&evidence(ro(1, None)), t(0), c(0, 0));
         let held = next_status(&evidence(ro(1, Some(ev0.clone()))), t(40), c(20, 2));
         assert_eq!((held.phase.as_str(), held.decisions.len()), ("Progressing", 1));
-        // 8 errors in 20: the whole interval is above 5%.
         assert_eq!(next_status(&evidence(ro(1, Some(ev0))), t(40), c(20, 8)).phase, "RolledBack");
     }
 
@@ -547,7 +760,6 @@ mod tests {
         let mut s = next_status(&ro(1, None), t(0), c(0, 0));
         s = next_status(&ro(1, Some(s)), t(31), c(40, 0));
         assert_eq!(s.step, 1);
-        // A new operator process only has the stored status: same input, same single decision.
         let resumed = next_status(&ro(1, Some(s.clone())), t(35), c(45, 0));
         assert_eq!(resumed, s);
         let advanced = next_status(&ro(1, Some(s)), t(62), c(80, 0));
@@ -577,11 +789,86 @@ mod tests {
         let services = w["spec"]["weighted"]["services"].as_array().unwrap();
         assert_eq!(services[0]["weight"], 95);
         assert_eq!(services[1]["weight"], 5);
+        assert_eq!(services[0]["port"], 8000);
     }
 
     #[test]
-    fn deployment_sets_release_from_image_tag() {
+    fn deployment_sets_release_from_image_tag_and_decouples_generic_images() {
         let d = deployment(&ro(1, None), "canary", "insightpulse:r002");
-        assert_eq!(d["spec"]["template"]["spec"]["containers"][0]["env"][0]["value"], "r002");
+        let env = d["spec"]["template"]["spec"]["containers"][0]["env"].as_array().unwrap();
+        assert_eq!(env[0]["name"], "INSIGHTPULSE_RELEASE_ID");
+        assert_eq!(env[0]["value"], "r002");
+        assert!(env.iter().any(|e| e["name"] == "INSIGHTPULSE_DB"));
+
+        let mut custom = ro(1, None);
+        custom.spec.port = 9090;
+        custom.spec.readiness_path = "/healthz".into();
+        custom.spec.release_env = Some("APP_VERSION".into());
+        custom.spec.env.insert("LOG_LEVEL".into(), "info".into());
+        let gd = deployment(&custom, "canary", "ghcr.io/example/orders:v2.4");
+        let c = &gd["spec"]["template"]["spec"]["containers"][0];
+        assert_eq!(c["ports"][0]["containerPort"], 9090);
+        assert_eq!(c["readinessProbe"]["httpGet"]["path"], "/healthz");
+        assert_eq!(c["readinessProbe"]["httpGet"]["port"], 9090);
+        let genv = c["env"].as_array().unwrap();
+        assert_eq!(genv.len(), 2);
+        assert_eq!(genv[0], json!({"name": "APP_VERSION", "value": "v2.4"}));
+        assert_eq!(genv[1], json!({"name": "LOG_LEVEL", "value": "info"}));
+        assert!(!genv.iter().any(|e| e["name"] == "INSIGHTPULSE_DB"));
+
+        let gs = service(&custom, "canary");
+        assert_eq!(gs["spec"]["ports"][0]["port"], 9090);
+        assert_eq!(gs["spec"]["ports"][0]["targetPort"], 9090);
+        let gw = weighted(&custom, 25);
+        assert_eq!(gw["spec"]["weighted"]["services"][1]["port"], 9090);
+    }
+
+    #[test]
+    fn detects_insightpulse_images_across_registries_ports_and_digests() {
+        let has_ip_db = |img: &str| {
+            let d = deployment(&ro(1, None), "canary", img);
+            d["spec"]["template"]["spec"]["containers"][0]["env"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|e| e["name"] == "INSIGHTPULSE_DB")
+        };
+        assert!(has_ip_db("localhost:5000/insightpulse"));
+        assert!(has_ip_db("ghcr.io/me/insightpulse:r002"));
+        assert!(has_ip_db("insightpulse@sha256:abcdef"));
+        assert!(!has_ip_db("localhost:5000/orders:v1"));
+    }
+
+    #[test]
+    fn conflict_on_previously_blocked_rollout_stays_idempotent_without_wiping_decisions() {
+        let orig_blocked = with_uid(
+            ro(1, Some(RolloutStatus {
+                phase: "Blocked".into(),
+                step: 0,
+                canary_weight: 0,
+                observed_generation: 1,
+                step_started_at: String::new(),
+                baseline: Counts::default(),
+                decisions: vec![Decision {
+                    at: "2026-12-16T00:00:00Z".into(),
+                    step: 0,
+                    action: "blocked".into(),
+                    reason: "target ip is mid-rollout under a/u-a/1".into(),
+                    evidence: json!({"owner": "a/u-a/1"}),
+                }],
+            })),
+            "u-b",
+        );
+        // Simulate pre-reset `orig_ro` handling when a Blocked rollout tries to reclaim and hits 409
+        assert_eq!(
+            classify_conflict(&orig_blocked, "Blocked", Some(("c/u-c/1", true))),
+            ConflictOutcome::Blocked("c/u-c/1".into())
+        );
+        // `blocked_status(&orig_blocked, ...)` returns None so earlier decisions aren't wiped or duplicated
+        assert_eq!(
+            blocked_status(&orig_blocked, "c/u-c/1", "2026-12-16T00:00:05Z".into()),
+            None
+        );
+        assert_eq!(orig_blocked.status.as_ref().unwrap().decisions.len(), 1);
     }
 }

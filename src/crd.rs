@@ -2,6 +2,7 @@
 use kube::CustomResource;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 
 #[derive(CustomResource, Deserialize, Serialize, Clone, Debug, JsonSchema)]
 #[kube(
@@ -37,12 +38,27 @@ pub struct RolloutSpec {
     /// name; two Rollouts with the same target are serialized by an ownership fence.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub target: Option<String>,
+    /// Container and Service port exposed by both releases. Defaults to 8000.
+    #[serde(default = "default_port")]
+    pub port: u16,
+    /// HTTP readiness probe path. Defaults to "/ready".
+    #[serde(default = "default_readiness_path")]
+    pub readiness_path: String,
+    /// Environment variable name injected with the image tag release ID. Defaults to
+    /// "INSIGHTPULSE_RELEASE_ID"; set to null to omit release injection.
+    #[serde(default = "default_release_env")]
+    pub release_env: Option<String>,
+    /// Extra environment variables injected into both stable and canary containers.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub env: BTreeMap<String, String>,
 }
 
 fn default_max_metric_age() -> u64 { 15 }
-
 fn default_step_interval() -> u64 { 30 }
 fn default_min_requests() -> u64 { 20 }
+fn default_port() -> u16 { 8000 }
+fn default_readiness_path() -> String { "/ready".into() }
+fn default_release_env() -> Option<String> { Some("INSIGHTPULSE_RELEASE_ID".into()) }
 
 #[derive(Deserialize, Serialize, Clone, Debug, JsonSchema)]
 #[serde(rename_all = "camelCase")]
@@ -105,6 +121,15 @@ impl RolloutSpec {
         if !(0.0..=1.0).contains(&self.metrics.error_rate) || self.metrics.p95_ms <= 0.0 {
             return Err("metrics.errorRate must be within 0..=1 and metrics.p95Ms positive".into());
         }
+        if self.port == 0 {
+            return Err("port must be greater than 0".into());
+        }
+        if self.readiness_path.is_empty() || !self.readiness_path.starts_with('/') {
+            return Err("readinessPath must be non-empty and start with '/'".into());
+        }
+        if self.release_env.as_deref().is_some_and(|s| s.trim().is_empty()) {
+            return Err("releaseEnv must be non-empty when set".into());
+        }
         Ok(())
     }
 }
@@ -130,6 +155,10 @@ mod tests {
             min_requests: 20,
             max_metric_age_s: 15,
             target: None,
+            port: default_port(),
+            readiness_path: default_readiness_path(),
+            release_env: default_release_env(),
+            env: BTreeMap::new(),
         }
     }
 
@@ -140,6 +169,59 @@ mod tests {
         assert!(spec(vec![5, 5]).validate().is_err());
         assert!(spec(vec![0, 50]).validate().is_err());
         assert!(spec(vec![50, 101]).validate().is_err());
+    }
+
+    #[test]
+    fn validates_port_and_readiness_path() {
+        let mut s = spec(vec![10, 100]);
+        s.port = 0;
+        assert!(s.validate().is_err());
+
+        let mut s = spec(vec![10, 100]);
+        s.readiness_path = "".into();
+        assert!(s.validate().is_err());
+
+        let mut s = spec(vec![10, 100]);
+        s.readiness_path = "healthz".into();
+        assert!(s.validate().is_err());
+
+        let mut s = spec(vec![10, 100]);
+        s.release_env = Some("  ".into());
+        assert!(s.validate().is_err());
+    }
+
+    #[test]
+    fn deserializes_legacy_yaml_with_defaults() {
+        let raw = r#"{
+            "stableImage": "insightpulse:r001",
+            "canaryImage": "insightpulse:r002",
+            "steps": [5, 25, 50, 100],
+            "metrics": {"errorRate": 0.05, "p95Ms": 500},
+            "deadlineS": 600
+        }"#;
+        let parsed: RolloutSpec = serde_json::from_str(raw).unwrap();
+        assert_eq!(parsed.port, 8000);
+        assert_eq!(parsed.readiness_path, "/ready");
+        assert_eq!(parsed.release_env.as_deref(), Some("INSIGHTPULSE_RELEASE_ID"));
+        assert!(parsed.env.is_empty());
+        assert!(parsed.validate().is_ok());
+
+        let disabled: RolloutSpec = serde_json::from_str(r#"{
+            "stableImage": "nginx:1.27",
+            "canaryImage": "nginx:1.28",
+            "steps": [10, 100],
+            "metrics": {"errorRate": 0.05, "p95Ms": 500},
+            "deadlineS": 600,
+            "port": 8080,
+            "readinessPath": "/healthz",
+            "releaseEnv": null,
+            "env": {"APP_MODE": "prod"}
+        }"#).unwrap();
+        assert_eq!(disabled.port, 8080);
+        assert_eq!(disabled.readiness_path, "/healthz");
+        assert_eq!(disabled.release_env, None);
+        assert_eq!(disabled.env.get("APP_MODE").map(String::as_str), Some("prod"));
+        assert!(disabled.validate().is_ok());
     }
 
     #[test]
